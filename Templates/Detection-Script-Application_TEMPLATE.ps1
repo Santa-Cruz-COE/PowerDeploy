@@ -27,6 +27,10 @@ $LocalRepoPath = "$WorkingDirectory\$RepoNickName"
 $LogRoot = "$WorkingDirectory\Logs\Detection_Logs"
 $ThisFileName = $MyInvocation.MyCommand.Name
 
+# Time limit for downloading the App Installer bundle (about 217 MB) in Install-WinGet Method 1. Intune runs
+# installs one at a time, so a stalled download would hold up every install behind it.
+$WinGetBundleDownloadTimeoutSec = 1800
+
 # Make sure log path is clean because AppToDetect could be anything
 
 $inputString = $AppToDetect
@@ -581,8 +585,83 @@ Function CheckAndInstall-NuGet{
 
 }
 
+# MIRRORED CODE: also in Installers\Install-WinGet.ps1 (Function Install-WinGet, Save-PDDownloadWithDeadline). Kept as a copy
+# so standalone Intune detection scripts can run without the repo. Change both together.
+function Save-PDDownloadWithDeadline {
+    # Downloads $Url to $OutFile, streaming to disk, with a hard wall-clock limit of $TimeoutSec over the whole
+    # transfer. In Windows PowerShell 5.1, Invoke-WebRequest -TimeoutSec does not bound reading the body, and a
+    # cancellation token may not interrupt a blocked read on .NET Framework, so every network wait (response
+    # headers, each body read) is a Task.Wait bounded by the time left. Redirects are followed.
+    # Throws TimeoutException when the limit is reached; on any failure the partial file is deleted and the
+    # error is thrown. Everything is disposed on every path.
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [int]$TimeoutSec
+    )
+
+    Add-Type -AssemblyName System.Net.Http
+    # Stopwatch, not the system clock: a time sync during setup can move the clock and would stretch or cut the limit.
+    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+    $msLeft = { [int][Math]::Max(0, [Math]::Ceiling(($TimeoutSec * 1000.0) - $elapsed.Elapsed.TotalMilliseconds)) }
+    $timeoutMessage = "Download did not finish within $($TimeoutSec)s: $Url"
+
+    $client = $null
+    $response = $null
+    $source = $null
+    $target = $null
+    try {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $true
+        $client = New-Object System.Net.Http.HttpClient($handler) # The client disposes the handler
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan # The deadline below is the limit
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('PowerDeploy')
+
+        $getTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+        if (-not $getTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+        $response = $getTask.Result
+        if (-not $response.IsSuccessStatusCode) {
+            throw "HTTP $([int]$response.StatusCode) $($response.ReasonPhrase): $Url"
+        }
+        $expectedLength = $response.Content.Headers.ContentLength
+
+        $streamTask = $response.Content.ReadAsStreamAsync()
+        if (-not $streamTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+        $source = $streamTask.Result
+
+        $target = New-Object System.IO.FileStream($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 81920
+        [long]$written = 0
+        while ($true) {
+            $readTask = $source.ReadAsync($buffer, 0, $buffer.Length)
+            if (-not $readTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+            $read = $readTask.Result
+            if ($read -le 0) { break }
+            $target.Write($buffer, 0, $read)
+            $written += $read
+        }
+        if ($null -ne $expectedLength -and $written -ne $expectedLength) {
+            throw "Download ended early: received $written of $expectedLength bytes: $Url"
+        }
+    } catch {
+        $failure = $_
+        if ($target) { $target.Dispose(); $target = $null }
+        try {
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction Stop }
+        } catch { }
+        throw $failure
+    } finally {
+        if ($target) { $target.Dispose() }
+        if ($source) { $source.Dispose() }
+        if ($response) { $response.Dispose() }
+        if ($client) { $client.Dispose() }
+    }
+}
+
 # This is an independent install-winget function to be used in InTune detection scripts or otherwise without having to access the full repo for the sake of full modularity
 # TODO: Is it possible to have this function use a local repo instead of redoing everything here?
+# MIRRORED CODE: also in Installers\Install-WinGet.ps1 (Function Install-WinGet, Save-PDDownloadWithDeadline). Kept as a copy
+# so standalone Intune detection scripts can run without the repo. Change both together.
 Function Install-WinGet {
 
     # Methods run in name order (Install-WinGet-1-..., -2-, -4-) until one works.
@@ -598,16 +677,22 @@ Function Install-WinGet {
             Write-Log "Attempting to provision App Installer (offline)..."
             $temp = join-path $WorkingDirectory "Temp\AppInstaller"
             #y$temp = Join-Path $env:TEMP "AppInstaller"
-            $Temp
-            Write-Log 'Attempting to do this: New-Item $temp @newItemSplat'
-            New-Item -path $temp -ItemType "Directory" -Force
-            Write-Log 'Attempting to do this: $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"'
+            Write-Log "Creating download folder: $temp"
+            New-Item -path $temp -ItemType "Directory" -Force | Out-Null
             $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
             
             # Use official shortlink which redirects to the current App Installer bundle
-            Write-Log 'Invoking web requesty'
             $url = "https://aka.ms/getwinget"
-            Invoke-WebRequest -Uri $url -OutFile $bundle -UseBasicParsing
+            Write-Log "Downloading the App Installer bundle from $url to $bundle (time limit: $($WinGetBundleDownloadTimeoutSec)s)..."
+            try {
+                Save-PDDownloadWithDeadline -Url $url -OutFile $bundle -TimeoutSec $WinGetBundleDownloadTimeoutSec
+            } catch {
+                $downloadError = $_.Exception
+                while ($downloadError.InnerException) { $downloadError = $downloadError.InnerException }
+                Write-Log "App Installer bundle download failed ($($downloadError.GetType().FullName): $($downloadError.Message))" "WARNING"
+                throw
+            }
+            Write-Log "Downloaded the App Installer bundle." "SUCCESS"
 
             Add-AppxProvisionedPackage -Online -PackagePath $bundle -SkipLicense | Out-Null
             Write-Log "Provisioned App Installer."
@@ -845,8 +930,11 @@ Function Detect--WinGetApplicationInstalled {
         
         # ...Attempt to install WinGet...
         Write-Log "Failed to confirm WinGet is installed and working. Now proceeding to attempt installing WinGet." "WARNING"
-        
-        Install-WinGet
+
+        # Discard Install-WinGet's pipeline output (its returned path, taskkill/installer text). Otherwise it joins
+        # this function's return value, $Detect becomes an array, and "$Detect -eq 0" reports not detected.
+        # Logging is unaffected: Write-Log writes with Write-Host.
+        $null = Install-WinGet
         
         $WinGet = Check-WinGet
         if ($WinGet -eq "Failure"){
