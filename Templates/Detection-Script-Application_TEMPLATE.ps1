@@ -585,43 +585,10 @@ Function CheckAndInstall-NuGet{
 # TODO: Is it possible to have this function use a local repo instead of redoing everything here?
 Function Install-WinGet {
 
-    # Method 1
-    Function Install-WinGet-1-AsherotoScript{
+    # Methods run in name order (Install-WinGet-1-..., -2-, -4-) until one works.
 
-        # METHOD: Asheroto installer script
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        # Pre Reqs
-        Write-Log "Running pre-reqs"
-        CheckAndInstall-NuGet
-
-        Try{
-
-            Write-Log "Now installing WinGet via Asheroto script"
-            Install-Script -Name winget-install -Force -Scope CurrentUser 2>&1
-            # Refresh environment variables
-            Start-Sleep 3
-            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-            Start-Sleep 3
-            #$result = 
-            winget-install -force # More options to try: https://github.com/asheroto/winget-install
-            #ForEach ($line in $result) { Write-Log "WINGET-INSTALL: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
-
-            Write-Log "WinGet installed successfully."
-
-        } Catch {
-            
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-
-        # Start-Sleep -Seconds 5
-        # $winget = Get-WingetPath
-    }
-
-    # Method 2
-    Function Install-WinGet-2-Offline-installer--Add-AppxProvisionedPackage-Online{
+    # Method 1 (runs first): Microsoft's aka.ms/getwinget link, no GitHub API lookup
+    Function Install-WinGet-1-Offline-installer--Add-AppxProvisionedPackage-Online{
         # TODO: NEEDS TESTING
         # METHOD: Offline-installer--Add-AppxProvisionedPackage-Online 
         Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
@@ -655,9 +622,45 @@ Function Install-WinGet {
 
     }
 
-    # Method 3 was removed: it asked api.github.com (60 requests per hour per public IP, shared by every
-    # device behind the same address) for the same bundle Method 2 downloads, and installed it for the
-    # current account only.
+    # Method 2: third-party winget-install script. It looks up the WinGet release on api.github.com (60
+    # requests per hour per public IP, shared by every device behind the same address), both as SYSTEM and
+    # when run by a local admin, so it runs after Method 1.
+    Function Install-WinGet-2-AsherotoScript{
+
+        # METHOD: Asheroto installer script
+        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
+
+        # Pre Reqs
+        Write-Log "Running pre-reqs"
+        CheckAndInstall-NuGet
+
+        Try{
+
+            Write-Log "Now installing WinGet via Asheroto script"
+            Install-Script -Name winget-install -Force -Scope CurrentUser 2>&1
+            # Refresh environment variables
+            Start-Sleep 3
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+            Start-Sleep 3
+            #$result =
+            winget-install -force # More options to try: https://github.com/asheroto/winget-install
+            #ForEach ($line in $result) { Write-Log "WINGET-INSTALL: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
+
+            Write-Log "WinGet installed successfully."
+
+        } Catch {
+
+            Write-Log "Provisioning failed: $_" "ERROR"
+            throw "$_"
+
+        }
+
+        # Start-Sleep -Seconds 5
+        # $winget = Get-WingetPath
+    }
+
+    # Method 3 was removed: it asked api.github.com for the same bundle Method 1 downloads, and installed it
+    # for the current account only.
 
     # Method 4
     Function Install-WinGet-4-OfficialMethod{
@@ -710,7 +713,6 @@ Function Install-WinGet {
 
             Write-Log "Killing WinGet processes..." # This may not be necessary
             Get-Process winget, AppInstallerCLI -ErrorAction SilentlyContinue | Stop-Process -Force
-            Get-Process msiexec -ErrorAction SilentlyContinue | Stop-Process -Force
             taskkill /IM winget.exe /T /F
             taskkill /IM AppInstallerCLI.exe /T /F
 
