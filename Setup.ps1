@@ -1082,7 +1082,7 @@ Write-LogBlock "`n$PotentialPrinterInTuneName`n"
     Write-Host ""
     Write-Host ((Get-Content -LiteralPath $UninstallCommandTXT -Raw).TrimEnd())
     Write-Host ""
-    Write-Log "     - Install time: 15 minutes"
+    Write-Log "     - Install time: 60 minutes"
     Write-Log "     - Allow available uninstall: Yes"
     Write-Log "     - Install behavior: System"
     Write-Log "     - Device restart behavior: No specific action"
@@ -2901,7 +2901,7 @@ Function WindowsApp--InTune-Setup{
     Write-Host ""
     Write-Host ((Get-Content -LiteralPath $UninstallCommandTXT -Raw).TrimEnd())
     Write-Host ""
-    Write-Log "     - Install time: 15 minutes"
+    Write-Log "     - Install time: 60 minutes"
     Write-Log "     - Allow available uninstall: No"
     Write-Log "     - Install behavior: System"
     Write-Log "     - Device restart behavior: No specific action"

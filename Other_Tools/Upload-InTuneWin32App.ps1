@@ -386,7 +386,7 @@ function Get-PDInstallationDefaultsReview {
     #>
     return [pscustomobject]@{
         InstallContext        = 'System'
-        InstallTimeoutMinutes = 15
+        InstallTimeoutMinutes = 60
         RestartBehavior       = 'No specific action (Graph deviceRestartBehavior=allow)'
         DetectionMethod       = 'Generated PowerShell script, 64-bit, signature checking disabled'
         Architectures         = 'x64,x86'

@@ -2557,7 +2557,9 @@ function New-PDWin32AppPayload {
             '@odata.type'           = '#microsoft.graph.win32LobAppInstallExperience'
             runAsAccount           = 'system'
             deviceRestartBehavior  = 'allow'
-            maxRunTimeInMinutes    = 15
+            # 60 = Intune's portal default. Must exceed PowerDeploy's own limits (WinGet bundle download 30 min,
+            # Git install up to about 21 min); a shorter value lets Intune stop the install first and report Failed.
+            maxRunTimeInMinutes    = 60
         }
         rules                           = @(
             @{
