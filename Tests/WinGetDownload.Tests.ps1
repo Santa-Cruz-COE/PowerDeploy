@@ -2,9 +2,9 @@
 
 .SYNOPSIS
     Offline behavioural tests for the time-limited App Installer bundle download used by Install-WinGet
-    Method 1 (aka.ms/getwinget). The helper Save-PDDownloadWithDeadline and Function Install-WinGet exist
-    as deliberate copies in Installers\Install-WinGet.ps1 and Templates\Detection-Script-Application_TEMPLATE.ps1;
-    both copies are tested.
+    Method 1 (aka.ms/getwinget). The helper Save-PDDownloadWithDeadline and Function Install-WinGet live only
+    in Installers\Install-WinGet.ps1; Templates\Detection-Script-Application_TEMPLATE.ps1 calls that script
+    instead of carrying a copy (checked by M01).
 
 .DESCRIPTION
     Same dependency-free harness as Tests\GitRunnerGitInstall.Tests.ps1.
@@ -67,9 +67,9 @@ function Assert-NotLike {
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $script:Copies = [ordered]@{
-    'Installers' = @{ Path = (Join-Path $repoRoot 'Installers\Install-WinGet.ps1');                       Other = 'Templates\Detection-Script-Application_TEMPLATE.ps1'; Fn = 'Save-PDTestDownload-Installers' }
-    'Detection'  = @{ Path = (Join-Path $repoRoot 'Templates\Detection-Script-Application_TEMPLATE.ps1'); Other = 'Installers\Install-WinGet.ps1';                       Fn = 'Save-PDTestDownload-Detection' }
+    'Installers' = @{ Path = (Join-Path $repoRoot 'Installers\Install-WinGet.ps1'); Fn = 'Save-PDTestDownload-Installers' }
 }
+$script:DetectionTemplatePath = Join-Path $repoRoot 'Templates\Detection-Script-Application_TEMPLATE.ps1'
 
 foreach ($copy in $script:Copies.Values) {
     if (-not (Test-Path -LiteralPath $copy.Path)) { Write-Host "FATAL: $($copy.Path) not found"; exit 2 }
@@ -84,7 +84,7 @@ function Get-FunctionAst {
     return $fn
 }
 
-# Load each helper copy under its own name, so both copies are exercised
+# Load the helper under a test name
 foreach ($copy in $script:Copies.Values) {
     $copy.HelperText = (Get-FunctionAst -Path $copy.Path -Name 'Save-PDDownloadWithDeadline').Extent.Text
     $renamed = $copy.HelperText -replace '^function Save-PDDownloadWithDeadline', ('function ' + $copy.Fn)
@@ -254,38 +254,28 @@ function Assert-TimedOut {
 }
 
 # ---------------------------------------------------------------------------
-# Cases: the two copies and the production setting
+# Cases: one copy, and the production setting
 # ---------------------------------------------------------------------------
 
-Add-TestCase 'M01' 'Save-PDDownloadWithDeadline is identical in both files' {
-    $a = $script:Copies['Installers'].HelperText
-    $b = $script:Copies['Detection'].HelperText
-    Assert-True ($a -ceq $b) 'helper text differs between the two files'
-}
-
-Add-TestCase 'M02' 'Install-WinGet Method 1 is identical in both files' {
-    $name = 'Install-WinGet-1-Offline-installer--Add-AppxProvisionedPackage-Online'
-    $a = (Get-FunctionAst -Path $script:Copies['Installers'].Path -Name $name).Extent.Text
-    $b = (Get-FunctionAst -Path $script:Copies['Detection'].Path -Name $name).Extent.Text
-    Assert-True ($a -ceq $b) 'Method 1 differs between the two files'
-}
-
-Add-TestCase 'M03' 'Function Install-WinGet and the helper carry the mirror tag naming the other file, in both files' {
-    foreach ($key in $script:Copies.Keys) {
-        $copy = $script:Copies[$key]
-        $lines = [System.IO.File]::ReadAllLines($copy.Path)
-        $tag1 = "# MIRRORED CODE: also in $($copy.Other) (Function Install-WinGet, Save-PDDownloadWithDeadline). Kept as a copy"
-        $tag2 = '# so standalone Intune detection scripts can run without the repo. Change both together.'
-        foreach ($decl in @('Function Install-WinGet {', 'function Save-PDDownloadWithDeadline {')) {
-            $at = [array]::IndexOf($lines, $decl)
-            Assert-True ($at -ge 2) "$key : '$decl' found"
-            Assert-Equal $tag1 $lines[$at - 2] "$key : tag line 1 above '$decl'"
-            Assert-Equal $tag2 $lines[$at - 1] "$key : tag line 2 above '$decl'"
-        }
+Add-TestCase 'M01' 'Detection template carries no WinGet copy and calls Installers\Install-WinGet.ps1' {
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:DetectionTemplatePath, [ref]$null, [ref]$parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'template parses'
+    $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+    foreach ($gone in @('TestWinGet', 'Check-WinGet', 'CheckAndInstall-NuGet', 'Save-PDDownloadWithDeadline', 'Install-WinGet')) {
+        Assert-True ($names -notcontains $gone) "template no longer defines $gone"
     }
+    $text = [System.IO.File]::ReadAllText($script:DetectionTemplatePath)
+    Assert-Like "*`$InstallWinGetScript = Join-Path (Split-Path -Path `$PSScriptRoot -Parent) 'Installers\Install-WinGet.ps1'*" $text 'script path built from the repo root'
+    Assert-Like '*& $InstallWinGetScript -ReturnWinGetPath:$True -WorkingDirectory $WorkingDirectory | Select-Object -Last 1*' $text 'calls Install-WinGet.ps1 like the installers'
+    Assert-NotLike '*WinGetBundleDownloadTimeoutSec*' $text 'no leftover download setting'
 }
 
-Add-TestCase 'M04' 'Production $WinGetBundleDownloadTimeoutSec is 1800 in both files' {
+Add-TestCase 'M02' 'Install-WinGet.ps1 no longer carries the mirror tags' {
+    Assert-NotLike '*MIRRORED CODE*' ([System.IO.File]::ReadAllText($script:Copies['Installers'].Path)) 'no mirror tag'
+}
+
+Add-TestCase 'M04' 'Production $WinGetBundleDownloadTimeoutSec is 1800' {
     foreach ($key in $script:Copies.Keys) {
         $text = [System.IO.File]::ReadAllText($script:Copies[$key].Path)
         Assert-Equal 1 ([regex]::Matches($text, '(?m)^\$WinGetBundleDownloadTimeoutSec = ').Count) "$key : one setting"
@@ -307,7 +297,7 @@ Add-TestCase 'M05' 'Method 1 uses the helper with the setting, no Invoke-WebRequ
 }
 
 # ---------------------------------------------------------------------------
-# Cases: Method 1 behaviour with stand-ins (both copies)
+# Cases: Method 1 behaviour with stand-ins
 # ---------------------------------------------------------------------------
 
 function Invoke-Method1 {
@@ -372,7 +362,7 @@ Add-TestCase 'B02' 'Method 1, download fails: failure logged with the innermost 
 }
 
 # ---------------------------------------------------------------------------
-# Cases: Save-PDDownloadWithDeadline against the local server (both copies)
+# Cases: Save-PDDownloadWithDeadline against the local server
 # ---------------------------------------------------------------------------
 
 Add-TestCase 'D01' 'Success: file written with the exact content' {

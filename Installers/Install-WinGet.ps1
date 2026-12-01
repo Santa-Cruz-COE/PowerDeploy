@@ -593,8 +593,6 @@ Function CheckAndInstall-NuGet{
 
 }
 
-# MIRRORED CODE: also in Templates\Detection-Script-Application_TEMPLATE.ps1 (Function Install-WinGet, Save-PDDownloadWithDeadline). Kept as a copy
-# so standalone Intune detection scripts can run without the repo. Change both together.
 function Save-PDDownloadWithDeadline {
     # Downloads $Url to $OutFile, streaming to disk, with a hard wall-clock limit of $TimeoutSec over the whole
     # transfer. In Windows PowerShell 5.1, Invoke-WebRequest -TimeoutSec does not bound reading the body, and a
@@ -666,8 +664,6 @@ function Save-PDDownloadWithDeadline {
     }
 }
 
-# MIRRORED CODE: also in Templates\Detection-Script-Application_TEMPLATE.ps1 (Function Install-WinGet, Save-PDDownloadWithDeadline). Kept as a copy
-# so standalone Intune detection scripts can run without the repo. Change both together.
 Function Install-WinGet {
 
     # Methods run in name order (Install-WinGet-1-..., -2-, -4-) until one works.
