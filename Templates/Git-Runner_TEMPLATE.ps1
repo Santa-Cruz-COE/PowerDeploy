@@ -215,6 +215,13 @@ $GitReleaseDownloadBaseUrl = "https://github.com/git-for-windows/git/releases/do
 $GitDownloadTimeoutSec = 300       # Whole installer download (connect, headers and body)
 $GitInstallerTimeoutSec = 600      # Git installer run; after this it is left running and the run exits 1618
 
+# Git commands (Invoke-PDGit). Each git run has a wall-clock limit so a stalled network transfer or a
+# credential prompt cannot hold up the Intune install queue. A git command that fails or times out ends
+# the run with exit 1, as before; the local repo copy is never run without a successful update.
+$GitNetworkTimeoutSec = 300        # git pull / git fetch: network transfer of new commits
+$GitCloneTimeoutSec = 600          # git clone: first download of the whole repo, larger than a pull
+$GitLocalTimeoutSec = 120          # Local-only commands (stash, switch, reset, config, remote, init, branch)
+
 # Ensure RepoUrl starts with https://
 $RepoUrl = if ($RepoUrl -notlike "https://*") { "https://$RepoUrl" } else { $RepoUrl }
 
@@ -463,6 +470,162 @@ function Save-PDGitInstaller {
     [System.IO.File]::WriteAllBytes($OutFile, $bytes)
 }
 
+function Invoke-PDGit {
+    # Runs git with $Arguments and a wall-clock limit of $TimeoutSec (Stopwatch based, not the system clock).
+    # Returns the output lines: all of stdout, then all of stderr (not interleaved). Sets $global:LASTEXITCODE
+    # to git's exit code, or to 1 when git could not be started or did not finish in time.
+    # Sets $script:PDGitFailureNote to a short reason (" Timed out after N seconds." etc.), or '' otherwise,
+    # for the caller's failure line.
+    #  - git is the one PowerShell finds on PATH (the same one a plain "git" call runs; CheckAndInstall-Git
+    #    refreshes PATH first). $GitPath is for tests only.
+    #  - Runs in $WorkingDirectory, default: the current PowerShell location (Push-Location does not change
+    #    the process working directory, so it is passed explicitly).
+    #  - GIT_TERMINAL_PROMPT=0 and GCM_INTERACTIVE=never, and stdin is closed, so a credential prompt fails
+    #    instead of waiting.
+    #  - stdout and stderr are read asynchronously, so a large output cannot fill a pipe and block git.
+    #  - On timeout the whole process tree is stopped (taskkill /T /F: git starts child processes such as
+    #    git-remote-https, which Process.Kill() in .NET Framework leaves running). Then, if
+    #    <RepoPath>\.git\index.lock was written after this git started, it is removed: a lock left by the
+    #    stopped git would make every later run fail. An older lock is left alone.
+    param(
+        # AllowEmptyString: an empty argument (e.g. an empty branch name) must reach git and fail there with a
+        # non-zero exit. Without it, binding throws, git never runs, and LASTEXITCODE keeps the previous call's 0.
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][int]$TimeoutSec,
+        [string]$WorkingDirectory,
+        [string]$RepoPath,
+        [string]$GitPath
+    )
+
+    $script:PDGitFailureNote = ''
+    $gitName = "git $($Arguments[0])"   # Only the subcommand is logged here; the full arguments can hold a token.
+
+    if ([string]::IsNullOrEmpty($WorkingDirectory)) { $WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath }
+    if ([string]::IsNullOrEmpty($RepoPath)) { $RepoPath = $WorkingDirectory }
+    if ([string]::IsNullOrEmpty($GitPath)) {
+        $gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $gitCommand) {
+            Write-Log "$gitName could not be started: git was not found on PATH." "ERROR"
+            $script:PDGitFailureNote = ' git was not found on PATH.'
+            $global:LASTEXITCODE = 1
+            return
+        }
+        $GitPath = $gitCommand.Source
+    }
+
+    # Windows command-line quoting (the rules git's C runtime uses to split arguments)
+    $quotedArguments = foreach ($argument in $Arguments) {
+        if ($argument -eq '') { '""' }
+        elseif ($argument -notmatch '[\s"]') { $argument }
+        else { '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitPath
+    $startInfo.Arguments = $quotedArguments -join ' '
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $startInfo.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $startedAtUtc = [DateTime]::UtcNow
+    try {
+        [void]$process.Start()
+    } catch {
+        Write-Log "$gitName could not be started ($GitPath): $($_.Exception.Message)" "ERROR"
+        $script:PDGitFailureNote = ' git could not be started.'
+        $process.Dispose()
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    try {
+        $process.StandardInput.Close()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $exited = $false
+        while (-not $exited) {
+            $remainingMs = ($TimeoutSec * 1000) - [long]$stopwatch.ElapsedMilliseconds
+            if ($remainingMs -le 0) { break }
+            $exited = $process.WaitForExit([int][Math]::Min($remainingMs, 500))
+        }
+
+        if (-not $exited) {
+            Write-Log "$gitName did not finish within $TimeoutSec seconds. Stopping it (process ID: $($process.Id)) and its child processes." "ERROR"
+            $script:PDGitFailureNote = " Timed out after $TimeoutSec seconds."
+
+            # taskkill output is not needed; it is bounded so this step cannot hang either.
+            $killInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $killInfo.FileName = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            $killInfo.Arguments = "/T /F /PID $($process.Id)"
+            $killInfo.UseShellExecute = $false
+            $killInfo.CreateNoWindow = $true
+            try {
+                $killer = [System.Diagnostics.Process]::Start($killInfo)
+                [void]$killer.WaitForExit(30000)
+                $killer.Dispose()
+            } catch {
+                Write-Log "taskkill could not be run: $($_.Exception.Message)" "WARNING"
+            }
+            if (-not $process.WaitForExit(10000)) {
+                try { $process.Kill() } catch { }
+                if (-not $process.WaitForExit(10000)) { Write-Log "$gitName (process ID: $($process.Id)) is still running after being stopped." "WARNING" }
+            }
+
+            $indexLock = Join-Path $RepoPath '.git\index.lock'
+            $lockItem = Get-Item -LiteralPath $indexLock -Force -ErrorAction SilentlyContinue
+            if ($lockItem) {
+                if ($lockItem.LastWriteTimeUtc -ge $startedAtUtc) {
+                    try {
+                        Remove-Item -LiteralPath $indexLock -Force -ErrorAction Stop
+                        Write-Log "Removed $indexLock, left by the stopped $gitName." "WARNING"
+                    } catch {
+                        Write-Log "Could not remove $indexLock, left by the stopped ${gitName}: $($_.Exception.Message)" "ERROR"
+                    }
+                } else {
+                    Write-Log "$indexLock is older than this run's $gitName and was left in place." "WARNING"
+                }
+            }
+        }
+
+        # The streams close when git and every child holding them have exited. A child left running
+        # (should not happen after taskkill) could keep them open, so this wait is bounded too.
+        $output = @()
+        try {
+            if ([System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 10000)) {
+                foreach ($text in @($stdoutTask.Result, $stderrTask.Result)) {
+                    if (-not [string]::IsNullOrEmpty($text)) { $output += @($text -split '\r?\n' | Where-Object { $_ -ne '' }) }
+                }
+            } else {
+                Write-Log "The output of $gitName could not be read: its output streams were still open 10 seconds after it ended." "WARNING"
+            }
+        } catch {
+            Write-Log "The output of $gitName could not be read: $($_.Exception.Message)" "WARNING"
+        }
+
+        if ($exited) {
+            $exitCode = $process.ExitCode
+        } else {
+            $exitCode = 1
+        }
+    } finally {
+        $process.Dispose()
+    }
+
+    $global:LASTEXITCODE = $exitCode
+    return $output
+}
+
 function CheckAndInstall-Git {
 
     # Refresh PATH from the registry before checking — this process may have started before a
@@ -636,7 +799,7 @@ Function Set-GitSafeDirectory {
     Write-Log "Configuring Git safe directory for: $LocalRepoPath"
     try {
         # Check if the directory is already in safe.directory list
-        $safeDirectories = git config --global --get-all safe.directory 2>&1
+        $safeDirectories = Invoke-PDGit -Arguments @('config', '--global', '--get-all', 'safe.directory') -TimeoutSec $GitLocalTimeoutSec
         ForEach ($line in $safeDirectories) { Write-Log "GIT: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
         $normalizedRepoPath = $LocalRepoPath -replace '\\', '/'
 
@@ -644,9 +807,7 @@ Function Set-GitSafeDirectory {
         if ($safeDirectories -notcontains $LocalRepoPath -and $safeDirectories -notcontains $normalizedRepoPath) {
             Write-Log "Adding $LocalRepoPath to Git safe directories..."
 
-            #git config --global --add safe.directory $normalizedRepoPath
-
-            $GitOutput = git config --global --add safe.directory $normalizedRepoPath 2>&1
+            $GitOutput = Invoke-PDGit -Arguments @('config', '--global', '--add', 'safe.directory', $normalizedRepoPath) -TimeoutSec $GitLocalTimeoutSec
             ForEach ($line in $GitOutput) { Write-Log "GIT: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
 
 
@@ -717,6 +878,8 @@ Write-Log "+++++ Git Runner +++++"
 Write-Log "RepoNickName: $RepoNickName"
 Write-Log "RepoUrl: $RepoUrl"
 Write-Log "RepoToken: $RepoToken"
+# An empty branch means main (Generate_Install-Command accepts "main (or empty)"; stamped scripts can carry '').
+if ([string]::IsNullOrWhiteSpace($RepoBranch)) { $RepoBranch = "main" }
 Write-Log "RepoBranch: $RepoBranch"
 Write-Log "ScriptPath: $ScriptPath"
 Write-Log "WorkingDirectory: $WorkingDirectory"
@@ -815,7 +978,7 @@ Set-GitSafeDirectory
 $DoClone = $False
 Write-Log "Now checking if local repo exists..."
 # Clone or update repository
-if(Test-Path $LocalRepoPath){
+if(Test-Path -LiteralPath $LocalRepoPath){
 
     Write-Log "Local repository exists."
     Push-Location $LocalRepoPath
@@ -825,30 +988,37 @@ if(Test-Path $LocalRepoPath){
 
         Write-Log "No .git folder. Attempting to add." "WARNING"
 
+        # A repair that fails part-way must not leave a half-made .git behind: later runs would see .git, skip
+        # this repair, and fail at git stash on every run. Remove it so the next run repairs again.
+        function Remove-PDIncompleteRepairGitDir {
+            Write-Log "Removing the incomplete .git folder so the next run repairs it again." "WARNING"
+            Remove-Item -LiteralPath (Join-Path $LocalRepoPath '.git') -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
 
         # foreach ($line in $gitOutput) {
         #     Write-Log "GIT: $line"
         # }
 
         Write-Log "RUNNING GIT: git init -b main"
-        $gitOutput = git init -b main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('init', '-b', 'main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git init.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git remote add origin $RepoUrl"
-        $gitOutput = git remote add origin $RepoUrl 2>&1 
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('remote', 'add', 'origin', $RepoUrl) -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git remote add.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git fetch origin"
-        $gitOutput = git fetch origin 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('fetch', 'origin') -TimeoutSec $GitNetworkTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git fetch.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git reset --hard origin/main"
-        $gitOutput = git reset --hard origin/main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('reset', '--hard', 'origin/main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git reset --hard origin/main.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git branch --set-upstream-to=origin/main main"
-        $gitOutput = git branch --set-upstream-to=origin/main main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
+        $gitOutput = Invoke-PDGit -Arguments @('branch', '--set-upstream-to=origin/main', 'main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git branch --set-upstream-to.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
     
        
         if (Test-Path "$LocalRepoPath\.git"){
@@ -877,14 +1047,14 @@ if(Test-Path $LocalRepoPath){
 
             Write-Log "Stashing any local changes before pulling latest commit..."
 
-            $gitOutput = git stash 2>&1 # Just in case there are local changes from a local admin or something
+            $gitOutput = Invoke-PDGit -Arguments @('stash') -TimeoutSec $GitLocalTimeoutSec # Just in case there are local changes from a local admin or something
             foreach ($line in $gitOutput) {
                 Write-Log "GIT: $line"
             }
 
             if ($LASTEXITCODE -ne 0) {
                 Write-Log "++++++++++++++++++++++"
-                Write-Log "SCRIPT: $ThisFileName | END | Failed at: git stashed." "ERROR"
+                Write-Log "SCRIPT: $ThisFileName | END | Failed at: git stashed.$script:PDGitFailureNote" "ERROR"
                 Exit 1            
             } else {
                 Write-Log "Successfully ran git stash" "SUCCESS"
@@ -892,14 +1062,14 @@ if(Test-Path $LocalRepoPath){
 
         }
 
-        $gitOutput = git pull 2>&1 # TODO: Need to add timeout and backup plan! Sometimes it gets frozen here. Maybe add functionality to just do a manual download.
+        $gitOutput = Invoke-PDGit -Arguments @('pull') -TimeoutSec $GitNetworkTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: git pull." "ERROR"
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: git pull.$script:PDGitFailureNote" "ERROR"
             Exit 1            
         } else {
             Write-Log "Successfully pulled latest changes" "SUCCESS"
@@ -915,13 +1085,25 @@ if(Test-Path $LocalRepoPath){
 if ($DoClone -eq $true){
 
     Write-Log "No local repo yet. Cloning repository..."
-    $gitOutput = git clone $RepoUrl $LocalRepoPath 2>&1
+    $gitOutput = Invoke-PDGit -Arguments @('clone', $RepoUrl, $LocalRepoPath) -TimeoutSec $GitCloneTimeoutSec -RepoPath $LocalRepoPath
     foreach ($line in $gitOutput) {
         Write-Log "GIT: $line"
     }
-    
+
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "SCRIPT: $ThisFileName | END | Failed to clone repository" "ERROR"
+        $cloneFailureNote = $script:PDGitFailureNote
+        # A clone that was stopped cannot clean up after itself. Its partial folder (this run created it: the
+        # clone path runs only when the folder did not exist) would send every later run down the update
+        # path against an incomplete repo, so it is removed and the next run clones again.
+        if (Test-Path -LiteralPath $LocalRepoPath) {
+            try {
+                Remove-Item -LiteralPath $LocalRepoPath -Recurse -Force -ErrorAction Stop
+                Write-Log "Removed the incomplete clone at: $LocalRepoPath" "WARNING"
+            } catch {
+                Write-Log "Could not remove the incomplete clone at: $LocalRepoPath ($($_.Exception.Message))" "ERROR"
+            }
+        }
+        Write-Log "SCRIPT: $ThisFileName | END | Failed to clone repository.$cloneFailureNote" "ERROR"
         exit 1
     } else {
         Write-Log "Successfully cloned repository" "SUCCESS"
@@ -940,38 +1122,38 @@ if ($RepoBranch -ne "main") {
         # $gitOutput = git checkout $RepoBranch 2>&1
 
         Write-Log "RUNNING GIT: git switch $RepoBranch"
-        $gitOutput = git switch $RepoBranch 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('switch', $RepoBranch) -TimeoutSec $GitLocalTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git switch $RepoBranch"" $RepoBranch." "ERROR"
-            Exit 1            
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git switch $RepoBranch"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
+            Exit 1
         }
 
         Write-Log "RUNNING GIT: git reset --hard HEAD"
-        $gitOutput = git reset --hard HEAD 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('reset', '--hard', 'HEAD') -TimeoutSec $GitLocalTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git reset --hard HEAD"" $RepoBranch." "ERROR"
-            Exit 1            
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git reset --hard HEAD"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
+            Exit 1
         }
 
         Write-Log "RUNNING GIT: git pull"
-        $gitOutput = git pull 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('pull') -TimeoutSec $GitNetworkTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git pull"" $RepoBranch." "ERROR"
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git pull"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
             Exit 1            
         } else {
             Write-Log "Successfully switched to branch: $RepoBranch" "SUCCESS"

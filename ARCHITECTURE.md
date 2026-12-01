@@ -416,7 +416,7 @@ Endpoints (SYSTEM context) need HTTPS egress to PowerDeploy's fixed hosts below,
 | Destination | Purpose |
 |---|---|
 | `<StorageAccountName>.blob.core.windows.net` | Catalogs, private payloads, printer drivers (SAS GET) |
-| `github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` | Repo clone/pull; git-for-windows installer (`github.com` release download); WinGet install Method 1, the third-party `winget-install` script, which as SYSTEM looks up the WinGet release on `api.github.com` |
+| `github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` | Repo clone/pull; git-for-windows installer (`github.com` release download); WinGet install Method 1 (`aka.ms/getwinget` redirects to the `winget-cli` release file on `github.com`); WinGet install Method 2, the third-party `winget-install` script, which looks up the WinGet release on `api.github.com` (directly as SYSTEM; through `Repair-WinGetPackageManager` as a local admin) |
 | `gitforwindows.org` | Latest Git for Windows version (`latest-tag.txt`), read before Git is installed |
 | `aka.ms`, `*.delivery.mp.microsoft.com`, `cdn.winget.microsoft.com`, `storeedgefd.dsx.mp.microsoft.com` | WinGet bootstrap and package sources (incl. msstore) |
 | `www.powershellgallery.com`, `onegetcdn.azureedge.net` | WinGet-install fallback module, NuGet provider |
