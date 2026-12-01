@@ -749,6 +749,49 @@ Add-TestCase 'C05' 'Through cmd.exe: Git-Runner that never starts (missing file,
     Assert-Equal 0 (Invoke-CommandLine -CommandLine $plain -Dir $dir) 'plain ending, missing file'
 }
 
+Add-TestCase 'C06' 'Win32 command over 1024 characters: generation stops with exit 1 and a message naming the command and its length' {
+    $dir = Join-Path $script:TempRoot 'cmdlen'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $child = Join-Path $dir 'run.ps1'
+    $fnText = Get-FunctionText -Path $generatorPath -Name 'New-IntuneGitRunnerCommand'
+    $body = @(
+        'function Write-Log { param([string]$Message, [string]$Level = "INFO") Write-Output "[$Level] $Message" }'
+        '$ThisFileName = "Generate_Install-Command.ps1"'
+        '$CustomGitRunnerMakerScript = { "stub-custom-script.ps1" }'
+        $fnText
+        '$cmd = New-IntuneGitRunnerCommand -Win32CommandLine -RepoNickName "R" -RepoUrl "https://example.invalid/r.git" -RepoBranch "main" -TargetWorkingDirectory "C:\ProgramData\PD" -ScriptPath "Installers\X.ps1" -ScriptParams @{ A = ("x" * 900) } -CustomNameModifier "Install-JSON-App.Long App"'
+        'Write-Output "RETURNED"'
+        'exit 0'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($child, $body)
+    # Windows PowerShell 5.1, the engine Setup runs the generator in
+    $out = & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $child 2>&1
+    $text = ($out | Out-String)
+    Assert-Equal 1 $LASTEXITCODE 'exit 1'
+    Assert-NotLike '*RETURNED*' $text 'no command returned'
+    Assert-Like "*The Intune command for 'Install-JSON-App.Long App' is * characters; Intune allows at most 1024.*" $text 'message names the command and the limit'
+}
+
+Add-TestCase 'C07' 'Win32 command within the limit is returned; the limit does not apply without -Win32CommandLine (detection, remediation)' {
+    $short = New-IntuneGitRunnerCommand -Win32CommandLine -RepoNickName 'R' -RepoUrl 'https://example.invalid/r.git' -RepoBranch 'main' -TargetWorkingDirectory 'C:\ProgramData\PD' -ScriptPath 'Installers\X.ps1' -ScriptParams @{ A = 'b' }
+    Assert-True ($short.Length -le 1024) "short command length $($short.Length)"
+    Assert-Equal 1 (Get-EndingCount $short) 'short command returned with its ending'
+    $long = New-IntuneGitRunnerCommand -RepoNickName 'R' -RepoUrl 'https://example.invalid/r.git' -RepoBranch 'main' -TargetWorkingDirectory 'C:\ProgramData\PD' -ScriptPath 'Installers\X.ps1' -ScriptParams @{ A = ('x' * 900) }
+    Assert-True ($long.Length -gt 1024) "long command length $($long.Length)"
+    Assert-Equal 1 (Get-EndingCount $long) 'long non-Win32 command returned'
+}
+
+Add-TestCase 'C08' 'The four Win32 install/uninstall commands (printer and app) pass -Win32CommandLine; detection and remediation commands do not' {
+    $text = [System.IO.File]::ReadAllText($generatorPath)
+    foreach ($fn in @('InstallPrinterByIP', 'UninstallPrinterByName', 'InstallAppWithJSON', 'UninstallApp')) {
+        $fnBody = Get-FunctionText -Path $generatorPath -Name $fn
+        $calls = [regex]::Matches($fnBody, '(?s)=\s*New-IntuneGitRunnerCommand\s*`\s*\r?\n(.*?)(\r?\n\s*\r?\n|\z)')
+        Assert-True ($calls.Count -ge 1) "$fn builds a command"
+        Assert-Like '*-Win32CommandLine*' $calls[0].Value "$fn first command is checked"
+    }
+    Assert-Equal 4 ([regex]::Matches($text, '(?m)^\s*-Win32CommandLine `')).Count 'exactly four call sites'
+}
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------

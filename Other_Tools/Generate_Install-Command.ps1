@@ -121,7 +121,8 @@ function New-IntuneGitRunnerCommand {
         [string]$ScriptPath,
         [hashtable]$ScriptParams,
         [string]$RequireOrgKeys='', # '' (no check), 'Printers' or 'Applications'. Install commands only.
-        [string]$CustomNameModifier
+        [string]$CustomNameModifier,
+        [switch]$Win32CommandLine # Set for commands pasted/uploaded as a Win32 app install or uninstall command (1024-character limit).
     )
 
     Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | START" -ForegroundColor Yellow
@@ -200,6 +201,16 @@ function New-IntuneGitRunnerCommand {
     }
     $command = $command.Substring(0, $command.Length - 1) + $RequireOrgKeysArg + '; if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE } else { exit 1 }' + '"'
         Write-Log ""
+
+    # Intune limits Win32 app install and uninstall commands to 1024 characters. Stop here with the reason
+    # instead of producing a command that cannot be used.
+    $Win32CommandLineMaxLength = 1024
+    if ($Win32CommandLine -and $command.Length -gt $Win32CommandLineMaxLength) {
+        $commandName = if ($CustomNameModifier) { $CustomNameModifier } else { $ScriptPath }
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | The Intune command for '$commandName' is $($command.Length) characters; Intune allows at most $Win32CommandLineMaxLength. Shorten the name or other values that go into this command (for example the app or printer name) and generate it again." "ERROR"
+        Write-Log "Command that was too long: $command" "ERROR"
+        Exit 1
+    }
 
 
     Write-Log "Custom command generated:" #-ForegroundColor Green
@@ -890,6 +901,7 @@ function InstallPrinterByIP {
     Write-Log "INSTALL COMMAND" -ForegroundColor Yellow
     $CustomNameModifier = "Install-Printer-IP.$PrinterName"
     $installCommand = New-IntuneGitRunnerCommand `
+        -Win32CommandLine `
         -RepoNickName "$RepoNickName" `
         -RepoUrl "$RepoURL" `
         -RepoBranch "$RepoBranch" `
@@ -1036,6 +1048,7 @@ function UninstallPrinterByName {
     Write-Log "UNINSTALL COMMAND" -ForegroundColor Yellow
     $CustomNameModifier = "Uninstall-Printer-Name.$PrinterName"
     $InstallCommand = New-IntuneGitRunnerCommand `
+        -Win32CommandLine `
         -RepoNickName "$RepoNickName" `
         -RepoUrl "$RepoURL" `
         -RepoBranch "$RepoBranch" `
@@ -1165,6 +1178,7 @@ function InstallAppWithJSON {
     Write-Log "INSTALL COMMAND" -ForegroundColor Yellow
     $CustomNameModifier = "Install-JSON-App.$ApplicationName"
     $installCommand = New-IntuneGitRunnerCommand `
+        -Win32CommandLine `
         -RepoNickName "$RepoNickName" `
         -RepoUrl "$RepoURL" `
         -RepoBranch "$RepoBranch" `
@@ -1380,6 +1394,7 @@ function UninstallApp {
     Write-Log "UNINSTALL COMMAND" -ForegroundColor Yellow
     $CustomNameModifier = "Uninstall-App.$ApplicationName"
     $InstallCommand = New-IntuneGitRunnerCommand `
+        -Win32CommandLine `
         -RepoNickName "$RepoNickName" `
         -RepoUrl "$RepoURL" `
         -RepoBranch "$RepoBranch" `
