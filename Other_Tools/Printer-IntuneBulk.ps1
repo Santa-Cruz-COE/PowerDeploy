@@ -412,6 +412,59 @@ function Get-PDIntunePrinterApps {
     return @($apps | Sort-Object PrinterName, DeployMode, DisplayName)
 }
 
+function Split-PDPrinterExistingApps {
+    <#
+        .SYNOPSIS
+        The one "already exists" rule (decision D1), shared by the bulk tool and the single-printer
+        wizard: an Intune printer app with the same PrinterName (case-insensitive) AND the same deploy
+        mode (case-insensitive: the parser says 'PRODUCTION' where Setup's mode may be 'Production').
+        Same-name apps in other modes are information only and are never touched. Pure; never calls
+        Graph.
+
+        .PARAMETER ExistingApps
+        Rows from Get-PDIntunePrinterApps (PrinterName and DeployMode already parsed).
+
+        .OUTPUTS
+        { SameMode = apps that may be replaced; OtherMode = same printer, other modes }
+    #>
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$ExistingApps,
+        [AllowNull()][string]$PrinterName,
+        [AllowNull()][string]$DeployMode
+    )
+
+    $name = ([string]$PrinterName).Trim()
+    $sameName = @()
+    if (-not [string]::IsNullOrWhiteSpace($name)) {
+        $sameName = @(@($ExistingApps) | Where-Object { $null -ne $_ -and ([string]$_.PrinterName) -ieq $name })
+    }
+
+    return [pscustomobject]@{
+        SameMode  = @($sameName | Where-Object { ([string]$_.DeployMode) -ieq $DeployMode })
+        OtherMode = @($sameName | Where-Object { ([string]$_.DeployMode) -ine $DeployMode })
+    }
+}
+
+function Find-PDPrinterExistingApps {
+    <#
+        .SYNOPSIS
+        Reads the printer apps from Intune and splits them for one printer with
+        Split-PDPrinterExistingApps. Throws when the list cannot be read, so a caller never creates
+        a printer without knowing whether it already exists.
+
+        .OUTPUTS
+        { SameMode; OtherMode }, each row { AppId; DisplayName; PrinterName; Department; DeployMode; Version; Created }
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$PrinterName,
+        [AllowNull()][string]$DeployMode,
+        [AllowNull()][object]$AuthContext
+    )
+
+    $apps = @(Get-PDIntunePrinterApps -AuthContext $AuthContext -Stage 'ExistingPrinter')
+    return (Split-PDPrinterExistingApps -ExistingApps $apps -PrinterName $PrinterName -DeployMode $DeployMode)
+}
+
 function ConvertFrom-PDWindowsAppIntuneDisplayName {
     <#
         .SYNOPSIS
@@ -777,9 +830,9 @@ function Resolve-PDPrinterBulkStage {
         if (-not [string]::IsNullOrWhiteSpace($groupIds.Error)) { $stage.Errors += ("Row {0}: {1}" -f $rowNumber, $groupIds.Error); continue }
 
         $canonicalName = ([string](Get-PDBulkRecordValue -Record $record -Name 'PrinterName')).Trim()
-        $sameName  = @(@($ExistingApps) | Where-Object { ([string]$_.PrinterName) -ieq $canonicalName })
-        $sameMode  = @($sameName | Where-Object { ([string]$_.DeployMode) -ieq $DeployMode })
-        $otherMode = @($sameName | Where-Object { ([string]$_.DeployMode) -ine $DeployMode })
+        $split     = Split-PDPrinterExistingApps -ExistingApps $ExistingApps -PrinterName $canonicalName -DeployMode $DeployMode
+        $sameMode  = @($split.SameMode)
+        $otherMode = @($split.OtherMode)
 
         $dept = Get-PDBulkRecordValue -Record $record -Name 'Department'
 

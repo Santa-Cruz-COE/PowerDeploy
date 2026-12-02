@@ -195,7 +195,8 @@ Add-TestCase 'B01' 'dot-sourcing the printer helpers and the bulk tools is silen
                         'New-IntuneTechnicalNotes', 'Get-PDPrinterSourceCommit', 'Get-PDPrinterIntuneDisplayName',
                         'ConvertFrom-PDPrinterIntuneDisplayName', 'New-PDPrinterIntuneMetadata',
                         'Get-PDPrinterJsonCatalog', 'New-PDPrinterBulkDraft', 'Resolve-PDPrinterBulkStage', 'Invoke-PDPrinterBulkCreate',
-                        'Get-PDIntunePrinterApps', 'Resolve-PDPrinterDeleteSelection', 'Invoke-PDPrinterBulkDelete',
+                        'Get-PDIntunePrinterApps', 'Split-PDPrinterExistingApps', 'Find-PDPrinterExistingApps',
+                        'Resolve-PDPrinterDeleteSelection', 'Invoke-PDPrinterBulkDelete',
                         'Get-PDIntuneAppListByPrefix', 'Get-PDIntuneWindowsApps', 'ConvertFrom-PDWindowsAppIntuneDisplayName',
                         'New-PDIntuneAppDeleteSheet', 'New-PDWindowsAppDeleteSheet', 'Resolve-PDIntuneAppDeleteSelection',
                         'Invoke-PDIntuneAppBulkDelete', 'Invoke-PDWindowsAppBulkDelete',
@@ -555,6 +556,89 @@ Add-TestCase 'B50' 'the printer list follows pages, keeps only real printer name
     Assert-Equal 'PRIVATE-DEVELOPMENT' $apps[0].DeployMode 'mode parsed'
     Assert-Equal 'HR' $apps[0].Department 'department parsed'
     Assert-Equal '2026-10-01' ($apps[1].Created.Substring(0, 10)) 'created date shown as a date'
+}
+
+# ---------------------------------------------------------------------------
+# Existing apps for one printer (shared by the bulk tool and the single-printer wizard)
+# ---------------------------------------------------------------------------
+
+Add-TestCase 'B44' 'the existing-app split: same name any case and same mode to replace, other modes info only' {
+    $renamed = ConvertFrom-PDPrinterIntuneDisplayName -DisplayName 'PRINTER: Alpha-Lobby [OLD - f9068c8]'
+    $existing = @(
+        (New-ExistingApp -Id 'dev-old'  -Name 'Alpha-Lobby' -Mode 'PRIVATE-DEVELOPMENT'),
+        (New-ExistingApp -Id 'dev-dept' -Name 'ALPHA-LOBBY' -Mode 'PRIVATE-DEVELOPMENT' -Dept 'Facilities'),
+        (New-ExistingApp -Id 'test-1'   -Name 'alpha-lobby' -Mode 'PUBLIC-TESTING'),
+        (New-ExistingApp -Id 'prod-1'   -Name 'Alpha-Lobby' -Mode 'Production'),
+        (New-ExistingApp -Id 'other-1'  -Name 'Alpha-Lobby-2' -Mode 'PRIVATE-DEVELOPMENT'),
+        [pscustomobject]@{ AppId = 'renamed'; DisplayName = 'PRINTER: Alpha-Lobby [OLD - f9068c8]'; PrinterName = $renamed.PrinterName; Department = ''; DeployMode = $renamed.DeployMode; Version = ''; Created = '' }
+    )
+
+    $dev = Split-PDPrinterExistingApps -ExistingApps $existing -PrinterName 'alpha-lobby' -DeployMode 'PRIVATE-DEVELOPMENT'
+    Assert-Equal 'dev-old,dev-dept' ((@($dev.SameMode) | ForEach-Object { $_.AppId }) -join ',') 'same name in any case, any department, same mode'
+    Assert-Equal 'test-1,prod-1' ((@($dev.OtherMode) | ForEach-Object { $_.AppId }) -join ',') 'other modes are listed separately'
+
+    $prod = Split-PDPrinterExistingApps -ExistingApps $existing -PrinterName ' Alpha-Lobby ' -DeployMode 'Production'
+    Assert-Equal 'prod-1' ((@($prod.SameMode) | ForEach-Object { $_.AppId }) -join ',') "Setup's 'Production' matches the parser's 'PRODUCTION'; a hand-renamed [OLD - x] app does not match"
+    Assert-Equal 'PRODUCTION' (@($prod.SameMode)[0].DeployMode) 'the parser really did say PRODUCTION'
+    Assert-Equal 3 @($prod.OtherMode).Count 'the development and testing copies are info only in production'
+    Assert-Equal 0 @(@($prod.SameMode) + @($prod.OtherMode) | Where-Object { $_.AppId -eq 'renamed' -or $_.AppId -eq 'other-1' }).Count 'a renamed app and a longer name are not this printer'
+
+    $none = Split-PDPrinterExistingApps -ExistingApps @() -PrinterName 'Alpha-Lobby' -DeployMode 'Production'
+    Assert-Equal 0 @($none.SameMode).Count 'nothing in Intune, nothing to replace'
+    $blank = Split-PDPrinterExistingApps -ExistingApps $existing -PrinterName '  ' -DeployMode 'Production'
+    Assert-Equal 0 (@($blank.SameMode).Count + @($blank.OtherMode).Count) 'a blank name matches nothing'
+}
+
+Add-TestCase 'B51' 'finding existing apps for one printer reads the printer list through Graph and splits it' {
+    Set-MockGraph -Router {
+        param($Method, $Uri)
+        if ($Method -eq 'Get' -and $Uri -like '*/deviceAppManagement/mobileApps?*') {
+            return (New-MockResponse -Body @{
+                value = @(
+                    @{ id = 'p1'; displayName = 'PRINTER: Lobby' },
+                    @{ id = 'd1'; displayName = 'PRINTER - HR: lobby [PUBLIC-DEVELOPMENT] [VER: aaa1111]' },
+                    @{ id = 'd2'; displayName = 'PRINTER: Lobby [PUBLIC-DEVELOPMENT] [VER: bbb2222]' },
+                    @{ id = 'x1'; displayName = 'PRINTER: Lobby West [PUBLIC-DEVELOPMENT] [VER: bbb2222]' }
+                )
+            })
+        }
+        return $null
+    }
+
+    $found = Find-PDPrinterExistingApps -PrinterName 'Lobby' -DeployMode 'PUBLIC-DEVELOPMENT' -AuthContext $script:FakeAuth
+    Assert-Equal 1 @(Get-MockCalls).Count 'one list read'
+    Assert-Equal 'Get' (Get-MockCalls)[0].Method 'reads only'
+    Assert-Equal 'd1,d2' ((@($found.SameMode) | ForEach-Object { $_.AppId } | Sort-Object) -join ',') 'both older commits of the same printer in this mode, whatever the department'
+    Assert-Equal 'p1' ((@($found.OtherMode) | ForEach-Object { $_.AppId }) -join ',') 'the production app is info only'
+    Assert-Like 'PRINTER*' (@($found.SameMode)[0].DisplayName) 'display name carried for the review screen'
+
+    Set-MockGraph -Router { param($Method, $Uri) return (New-MockResponse -Status 403 -Body @{ error = @{ code = 'Forbidden'; message = 'no' } }) }
+    $null = Assert-Throws -Body { Find-PDPrinterExistingApps -PrinterName 'Lobby' -DeployMode 'PUBLIC-DEVELOPMENT' -AuthContext $script:FakeAuth } -Message 'a list that cannot be read throws, so nothing is created blind'
+}
+
+Add-TestCase 'B52' 'the single-printer wizard passes the lookup, and its upload deletes old apps only after a successful create' {
+    $wizard = @($script:SetupFunctions | Where-Object { $_.Name -eq 'Printer--InTune-Setup' })[0].Extent.Text
+    Assert-True ($wizard.Contains('ExistingAppLookup') -and $wizard.Contains('Find-PDPrinterExistingApps')) 'the wizard passes a lookup built on Find-PDPrinterExistingApps'
+    Assert-True ($wizard.Contains('${function:Find-PDPrinterExistingApps}')) 'the closure captures the function itself: by name it is not found when Setup is started as .\Setup.ps1'
+    Assert-True ($wizard.Contains('$PrinterIntuneBulkLoadError')) 'the lookup depends on the bulk library having loaded'
+    Assert-True ($wizard.Contains('Invoke-InTuneAutoUpload @PrinterAutoUploadArgs')) 'the wizard calls the uploader with the lookup arguments'
+
+    $upload = @($script:SetupFunctions | Where-Object { $_.Name -eq 'Invoke-InTuneAutoUpload' })[0]
+    Assert-True ($null -ne $upload.Body.ParamBlock -and @($upload.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ExistingAppLookup' }).Count -eq 1) 'Invoke-InTuneAutoUpload takes -ExistingAppLookup'
+    $text = $upload.Extent.Text
+    $dryRun   = $text.IndexOf('-DryRun')
+    $lookup   = $text.IndexOf('& $ExistingAppLookup $LookupAuthContext')
+    $create   = $text.IndexOf('-AllowDuplicateName:$AllowDuplicate')
+    $success  = $text.IndexOf('$Result.Success')
+    $delete   = $text.IndexOf('Remove-PDIntuneAppWithBackup')
+    Assert-True ($dryRun -gt 0 -and $lookup -gt $dryRun) 'the lookup runs after the dry run'
+    Assert-True ($create -gt $lookup) 'the create comes after the lookup'
+    Assert-True ($success -gt $create -and $delete -gt $success) 'old apps are deleted only after the create reported success'
+    Assert-Equal 1 ([regex]::Matches($text, 'Remove-PDIntuneAppWithBackup')).Count 'there is exactly one delete call'
+
+    $windowsWizard = @($script:SetupFunctions | Where-Object { $_.Name -eq 'WindowsApp--InTune-Setup' })
+    Assert-Equal 1 $windowsWizard.Count 'the Windows app wizard exists once'
+    Assert-True ($windowsWizard[0].Extent.Text.Contains('Invoke-InTuneAutoUpload -Metadata $AppIntuneMetadata') -and -not $windowsWizard[0].Extent.Text.Contains('ExistingAppLookup')) 'the Windows app wizard is unchanged and passes no lookup'
 }
 
 # ---------------------------------------------------------------------------

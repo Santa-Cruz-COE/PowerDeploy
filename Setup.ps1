@@ -1011,7 +1011,27 @@ function Printer--InTune-Setup{
     Write-Log ""
 
     if ((Read-IntunePublishChoice) -eq '2') {
-        if (Invoke-InTuneAutoUpload -Metadata $PrinterIntuneMetadata) { return }
+        # An earlier app for this printer in this deploy mode (any commit, any department) is offered
+        # for replacement, by the same rule the bulk tool uses. That rule lives in the optional bulk
+        # library; without it the upload still works but cannot see older apps for this printer.
+        $PrinterAutoUploadArgs = @{ Metadata = $PrinterIntuneMetadata }
+        if ($null -eq $PrinterIntuneBulkLoadError) {
+            # GetNewClosure() runs the block in a new module that sees only global functions; when
+            # Setup is started from a console (.\Setup.ps1) the bulk library's functions are in this
+            # script's scope, not global. The function itself is captured, so the call never looks
+            # its name up.
+            $LookupPrinterName = [string]$PrinterName
+            $LookupDeployMode  = [string]$Global:DeployMode
+            $LookupFunction    = ${function:Find-PDPrinterExistingApps}
+            $PrinterAutoUploadArgs.ExistingAppLookup = {
+                param($AuthContext)
+                & $LookupFunction -PrinterName $LookupPrinterName -DeployMode $LookupDeployMode -AuthContext $AuthContext
+            }.GetNewClosure()
+        } else {
+            Write-Log "Existing Intune apps for this printer cannot be checked for replacement: $PrinterIntuneBulkLoadError" 'WARNING'
+            Write-Log ""
+        }
+        if (Invoke-InTuneAutoUpload @PrinterAutoUploadArgs) { return }
         Clear
         Write-Log "==========================================================================================="
         Write-Log "UPLOAD AND CREATE INTUNE WIN32 APPLICATION (GUIDED)"
@@ -7420,9 +7440,19 @@ Function Invoke-InTuneAutoUpload {
         Spec 5.1 steps 5-13. Returns $true only when the app was published and verified; any other
         outcome (no credential, failed check, declined duplicate or confirmation, failed upload)
         returns $false and the calling wizard continues with the guided walkthrough.
+
+        -ExistingAppLookup (optional) finds earlier apps for the same thing in the current deploy
+        mode, whatever their exact name (a printer app from an older commit has a different
+        "[VER: x]"). It is called as & $ExistingAppLookup $AuthContext after the dry run succeeds
+        and returns { SameMode; OtherMode }, rows with AppId and DisplayName. SameMode apps can be
+        replaced: the new app is created first, and ONLY after that succeeds is each old app backed
+        up and deleted. OtherMode apps are shown and never touched. A lookup that fails stops the
+        automatic setup (it never creates without knowing). Callers that do not pass it behave as
+        before.
     #>
     param(
-        [Parameter(Mandatory = $true)][hashtable]$Metadata
+        [Parameter(Mandatory = $true)][hashtable]$Metadata,
+        [AllowNull()][scriptblock]$ExistingAppLookup = $null
     )
 
     $DownloadedIconPath = $null
@@ -7516,6 +7546,11 @@ Function Invoke-InTuneAutoUpload {
 
         $AllowDuplicate = $false
 
+        # Apps to replace (set only with -ExistingAppLookup and an explicit yes) and the Graph
+        # context they were found with, which is also used to delete them.
+        $ReplaceApps = @()
+        $LookupAuthContext = $null
+
         $AskGroups = $true
 
         While ($true) {
@@ -7559,17 +7594,74 @@ Function Invoke-InTuneAutoUpload {
                 return $false
             }
 
+            # Earlier apps for the same thing in this deploy mode, whatever their exact name. Looked up
+            # again on every pass, after the dry run, and a failed lookup never falls through to
+            # creating: without it, a second app for the same printer could be created unnoticed.
+            $ExistingSameMode  = @()
+            $ExistingOtherMode = @()
+            if ($null -ne $ExistingAppLookup) {
+                try {
+                    $LookupAuthContext = @{ Credential = (Get-PDGraphCredential) }
+                    $Existing = & $ExistingAppLookup $LookupAuthContext
+                    if ($null -eq $Existing) { throw "The check for existing apps returned nothing." }
+                    $ExistingSameMode  = @(@($Existing.SameMode)  | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.AppId) })
+                    $ExistingOtherMode = @(@($Existing.OtherMode) | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.AppId) })
+                } Catch {
+                    Write-Log "Could not check Intune for existing apps for this printer, so nothing was created:" 'ERROR'
+                    Show-GraphUploadError -Failure $_
+                    Write-Log ""
+                    if (Read-GraphUploadYesNo -Question 'Check Intune for existing apps again?' -Default $true -Note 'Answer n to continue with the guided manual setup instead.') {
+                        continue
+                    }
+                    Write-Log "Continuing with the guided manual setup." 'WARNING'
+                    Pause
+                    return $false
+                }
+            }
+
             Show-IntuneUploadReview -Review $Review
 
-            # Step 9: a duplicate name needs its own explicit yes.
-            $AllowDuplicate = $false
-            if (@($Review.DuplicateApps).Count -gt 0) {
-                $AllowDuplicate = Read-GraphUploadYesNo -Question 'Create ANOTHER app with the same name anyway?' -Default $false
-                if (-not $AllowDuplicate) {
+            if ($ExistingSameMode.Count -gt 0) {
+                Write-Log ("THIS PRINTER ALREADY EXISTS IN INTUNE IN {0} MODE:" -f ([string]$Global:DeployMode).ToUpperInvariant()) 'WARNING'
+                foreach ($App in $ExistingSameMode) {
+                    Write-Log ("     {0} ({1})" -f $App.DisplayName, $App.AppId) 'WARNING'
+                }
+                Write-Log ""
+            }
+            if ($ExistingOtherMode.Count -gt 0) {
+                Write-Log "The same printer in other deploy modes (never touched):" 'INFO2'
+                foreach ($App in $ExistingOtherMode) {
+                    Write-Log ("     {0} ({1})" -f $App.DisplayName, $App.AppId) 'INFO2'
+                }
+                Write-Log ""
+            }
+
+            # Replacing needs its own explicit yes. Declining stops here: creating a second app for
+            # the same printer in the same mode is what the lookup exists to prevent.
+            $ReplaceApps = @()
+            if ($ExistingSameMode.Count -gt 0) {
+                $ReplaceNote = "The new app is created first. Only after it is created and verified is each app listed above backed up and deleted.`n" +
+                               "The install history of a deleted app in Intune is lost.`n" +
+                               "Answer n to continue with the guided manual setup instead."
+                if (-not (Read-GraphUploadYesNo -Question 'Replace the existing app(s) listed above with this new one?' -Default $false -Note $ReplaceNote)) {
+                    Write-Log "Not replacing the existing app(s); nothing was created. Continuing with the guided manual setup." 'WARNING'
+                    Pause
+                    return $false
+                }
+                $ReplaceApps = $ExistingSameMode
+            }
+            $ReplaceIds = @($ReplaceApps | ForEach-Object { ([string]$_.AppId).ToLowerInvariant() })
+
+            # Step 9: a duplicate name needs its own explicit yes, unless that app is one being replaced.
+            $AllowDuplicate = ($ReplaceApps.Count -gt 0)
+            $OtherDuplicates = @(@($Review.DuplicateApps) | Where-Object { $ReplaceIds -notcontains ([string]$_.Id).ToLowerInvariant() })
+            if ($OtherDuplicates.Count -gt 0) {
+                if (-not (Read-GraphUploadYesNo -Question 'Create ANOTHER app with the same name anyway?' -Default $false)) {
                     Write-Log "Not creating a duplicate. Continuing with the guided manual setup." 'WARNING'
                     Pause
                     return $false
                 }
+                $AllowDuplicate = $true
             }
 
             # Step 10.
@@ -7611,6 +7703,28 @@ Function Invoke-InTuneAutoUpload {
             foreach ($Warning in @($Result.Warnings)) {
                 if (-not [string]::IsNullOrWhiteSpace([string]$Warning)) { Write-Log $Warning 'WARNING' }
             }
+
+            # Replace: ONLY now that the new app exists, back up and delete each old one. A failure
+            # here leaves the new app in place and the old one with it; the app was still published.
+            $ReplaceTargets = @($ReplaceApps | Where-Object { [string]$_.AppId -ne [string]$Result.AppId })
+            if ($ReplaceTargets.Count -gt 0) {
+                $ReplaceBackupFolder = Join-Path $WorkingDirectory ("TEMP\PrinterSingle\Replace_" + (Get-Date -Format 'yyyyMMdd_HHmmss') + "\backups")
+                Write-Log ""
+                Write-Log "Removing the replaced app(s), each backed up first..."
+                foreach ($Old in $ReplaceTargets) {
+                    $Outcome = Remove-PDIntuneAppWithBackup -AppId ([string]$Old.AppId) -BackupFolder $ReplaceBackupFolder -AuthContext $LookupAuthContext
+                    switch ([string]$Outcome.Result) {
+                        'Deleted'     { Write-Log ("     Deleted {0} ({1}). Backup: {2}" -f $Old.DisplayName, $Old.AppId, $Outcome.BackupFile) 'SUCCESS' }
+                        'AlreadyGone' { Write-Log ("     {0} ({1}) was already gone from Intune." -f $Old.DisplayName, $Old.AppId) 'INFO2' }
+                        default {
+                            Write-Log ("     {0} ({1}) was NOT removed: {2}" -f $Old.DisplayName, $Old.AppId, $Outcome.Error) 'ERROR'
+                            Write-Log ("     The new app {0} was created, but the old app {1} is still in Intune. Printer--InTune-BulkDelete can remove it." -f $Result.AppId, $Old.AppId) 'WARNING'
+                        }
+                    }
+                }
+                Write-Log ("Backups of the replaced apps: {0}" -f $ReplaceBackupFolder) 'INFO2'
+            }
+
             Write-Log ""
             Write-Log "Please verify installation, detection, and uninstall on a test device." 'WARNING'
             Write-Log ""
@@ -7638,6 +7752,11 @@ Function Invoke-InTuneAutoUpload {
             }
         }
 
+        if (@($ReplaceApps).Count -gt 0) {
+            Write-Log ""
+            Write-Log ("The existing app(s) were not touched: {0}" -f (@($ReplaceApps | ForEach-Object { [string]$_.AppId }) -join ', ')) 'WARNING'
+        }
+
         Write-Log ""
         Write-Log "Continuing with the guided manual setup." 'WARNING'
         Pause
@@ -7646,6 +7765,12 @@ Function Invoke-InTuneAutoUpload {
     } Catch {
 
         Show-GraphUploadError -Failure $_
+        # Old apps are deleted only after a successful upload, so with no upload result they are
+        # still there; say so, as the failed-result path above does.
+        $UntouchedIds = @(@($ReplaceApps) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.AppId })
+        if ($null -eq $Result -and $UntouchedIds.Count -gt 0) {
+            Write-Log ("The existing app(s) were not touched: {0}" -f ($UntouchedIds -join ', ')) 'WARNING'
+        }
         Write-Log "Continuing with the guided manual setup." 'WARNING'
         Pause
         return $false
