@@ -412,14 +412,45 @@ function Get-PDIntunePrinterApps {
     return @($apps | Sort-Object PrinterName, DeployMode, DisplayName)
 }
 
+function Split-PDIntuneExistingApps {
+    <#
+        .SYNOPSIS
+        The one "already exists" rule (decision D1), for printers and Windows apps alike: an Intune
+        app whose parsed name (the KeyProperty column: PrinterName or AppName) equals Name
+        (trimmed, case-insensitive) AND whose deploy mode equals DeployMode (case-insensitive: the
+        parsers say 'PRODUCTION' where Setup's mode may be 'Production'). Same-name apps in other
+        modes are information only and are never touched. Pure; never calls Graph.
+
+        .PARAMETER ExistingApps
+        Rows from Get-PDIntunePrinterApps or Get-PDIntuneWindowsApps (name and DeployMode parsed).
+
+        .OUTPUTS
+        { SameMode = apps that may be replaced; OtherMode = same name, other modes }
+    #>
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$ExistingApps,
+        [Parameter(Mandatory = $true)][ValidateSet('PrinterName', 'AppName')][string]$KeyProperty,
+        [AllowNull()][string]$Name,
+        [AllowNull()][string]$DeployMode
+    )
+
+    $key = ([string]$Name).Trim()
+    $sameName = @()
+    if (-not [string]::IsNullOrWhiteSpace($key)) {
+        $sameName = @(@($ExistingApps) | Where-Object { $null -ne $_ -and ([string]$_.$KeyProperty) -ieq $key })
+    }
+
+    return [pscustomobject]@{
+        SameMode  = @($sameName | Where-Object { ([string]$_.DeployMode) -ieq $DeployMode })
+        OtherMode = @($sameName | Where-Object { ([string]$_.DeployMode) -ine $DeployMode })
+    }
+}
+
 function Split-PDPrinterExistingApps {
     <#
         .SYNOPSIS
-        The one "already exists" rule (decision D1), shared by the bulk tool and the single-printer
-        wizard: an Intune printer app with the same PrinterName (case-insensitive) AND the same deploy
-        mode (case-insensitive: the parser says 'PRODUCTION' where Setup's mode may be 'Production').
-        Same-name apps in other modes are information only and are never touched. Pure; never calls
-        Graph.
+        Split-PDIntuneExistingApps for printer apps (same PrinterName, same deploy mode), shared by
+        the bulk tool and the single-printer wizard.
 
         .PARAMETER ExistingApps
         Rows from Get-PDIntunePrinterApps (PrinterName and DeployMode already parsed).
@@ -433,16 +464,7 @@ function Split-PDPrinterExistingApps {
         [AllowNull()][string]$DeployMode
     )
 
-    $name = ([string]$PrinterName).Trim()
-    $sameName = @()
-    if (-not [string]::IsNullOrWhiteSpace($name)) {
-        $sameName = @(@($ExistingApps) | Where-Object { $null -ne $_ -and ([string]$_.PrinterName) -ieq $name })
-    }
-
-    return [pscustomobject]@{
-        SameMode  = @($sameName | Where-Object { ([string]$_.DeployMode) -ieq $DeployMode })
-        OtherMode = @($sameName | Where-Object { ([string]$_.DeployMode) -ine $DeployMode })
-    }
+    return (Split-PDIntuneExistingApps -ExistingApps $ExistingApps -KeyProperty 'PrinterName' -Name $PrinterName -DeployMode $DeployMode)
 }
 
 function Find-PDPrinterExistingApps {
@@ -550,6 +572,26 @@ function Get-PDIntuneWindowsApps {
     }
 
     return @($apps | Sort-Object AppName, DeployMode, DisplayName)
+}
+
+function Find-PDWindowsAppExistingApps {
+    <#
+        .SYNOPSIS
+        Reads the Windows apps from Intune and splits them for one app with
+        Split-PDIntuneExistingApps (same AppName, same deploy mode). Throws when the list cannot be
+        read, so a caller never creates an app without knowing whether it already exists.
+
+        .OUTPUTS
+        { SameMode; OtherMode }, each row { AppId; DisplayName; AppName; DeployMode; Version; Created }
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$AppName,
+        [AllowNull()][string]$DeployMode,
+        [AllowNull()][object]$AuthContext
+    )
+
+    $apps = @(Get-PDIntuneWindowsApps -AuthContext $AuthContext -Stage 'ExistingApp')
+    return (Split-PDIntuneExistingApps -ExistingApps $apps -KeyProperty 'AppName' -Name $AppName -DeployMode $DeployMode)
 }
 
 function Backup-PDIntuneApp {

@@ -196,6 +196,7 @@ Add-TestCase 'B01' 'dot-sourcing the printer helpers and the bulk tools is silen
                         'ConvertFrom-PDPrinterIntuneDisplayName', 'New-PDPrinterIntuneMetadata',
                         'Get-PDPrinterJsonCatalog', 'New-PDPrinterBulkDraft', 'Resolve-PDPrinterBulkStage', 'Invoke-PDPrinterBulkCreate',
                         'Get-PDIntunePrinterApps', 'Split-PDPrinterExistingApps', 'Find-PDPrinterExistingApps',
+                        'Split-PDIntuneExistingApps', 'Find-PDWindowsAppExistingApps',
                         'Resolve-PDPrinterDeleteSelection', 'Invoke-PDPrinterBulkDelete',
                         'Get-PDIntuneAppListByPrefix', 'Get-PDIntuneWindowsApps', 'ConvertFrom-PDWindowsAppIntuneDisplayName',
                         'New-PDIntuneAppDeleteSheet', 'New-PDWindowsAppDeleteSheet', 'Resolve-PDIntuneAppDeleteSelection',
@@ -636,9 +637,78 @@ Add-TestCase 'B52' 'the single-printer wizard passes the lookup, and its upload 
     Assert-True ($success -gt $create -and $delete -gt $success) 'old apps are deleted only after the create reported success'
     Assert-Equal 1 ([regex]::Matches($text, 'Remove-PDIntuneAppWithBackup')).Count 'there is exactly one delete call'
 
+    Assert-True ($wizard.Contains("ExistingAppNoun           = 'printer'") -and $wizard.Contains("'Printer--InTune-BulkDelete'") -and $wizard.Contains("ReplaceBackupFolderName   = 'PrinterSingle'")) 'the printer wizard keeps its printer text, bulk delete tool, and TEMP\PrinterSingle backups'
+    foreach ($param in @('ExistingAppNoun', 'ExistingAppBulkDeleteTool', 'ReplaceBackupFolderName')) {
+        Assert-Equal 1 @($upload.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $param }).Count "Invoke-InTuneAutoUpload takes -$param"
+    }
+    Assert-True (-not $text.Contains('THIS PRINTER') -and -not $text.Contains('Printer--InTune-BulkDelete') -and -not $text.Contains('PrinterSingle')) 'the uploader has no printer-only text or paths of its own'
+
     $windowsWizard = @($script:SetupFunctions | Where-Object { $_.Name -eq 'WindowsApp--InTune-Setup' })
     Assert-Equal 1 $windowsWizard.Count 'the Windows app wizard exists once'
-    Assert-True ($windowsWizard[0].Extent.Text.Contains('Invoke-InTuneAutoUpload -Metadata $AppIntuneMetadata') -and -not $windowsWizard[0].Extent.Text.Contains('ExistingAppLookup')) 'the Windows app wizard is unchanged and passes no lookup'
+    $appWizard = $windowsWizard[0].Extent.Text
+    Assert-True ($appWizard.Contains('ExistingAppLookup') -and $appWizard.Contains('${function:Find-PDWindowsAppExistingApps}')) 'the Windows app wizard passes a lookup that captures Find-PDWindowsAppExistingApps itself'
+    Assert-True ($appWizard.Contains('$PrinterIntuneBulkLoadError')) 'the app lookup depends on the bulk library having loaded'
+    Assert-True ($appWizard.Contains('Invoke-InTuneAutoUpload @AppAutoUploadArgs') -and -not $appWizard.Contains('Invoke-InTuneAutoUpload -Metadata $AppIntuneMetadata')) 'the Windows app wizard calls the uploader with the lookup arguments'
+    Assert-True ($appWizard.Contains("'WindowsApp--InTune-BulkDelete'") -and $appWizard.Contains("ReplaceBackupFolderName   = 'AppSingle'")) 'the Windows app wizard names its own bulk delete tool and backup folder'
+}
+
+Add-TestCase 'B53' 'the Windows app split: same name after APP: any case, same mode to replace, other modes info only' {
+    $names = @(
+        @{ Id = 'dev-a';   Display = 'APP: FlameShot [MODE: PUBLIC-DEVELOPMENT] [VER: 5ca13a5]' },
+        @{ Id = 'dev-b';   Display = 'APP: flameshot [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab.UnstagedChanges]' },
+        @{ Id = 'test-1';  Display = 'APP: FlameShot [MODE: PUBLIC-TESTING] [VER: 85300ab]' },
+        @{ Id = 'prod-1';  Display = 'APP: FlameShot' },
+        @{ Id = 'longer';  Display = 'APP: FlameShot Portable [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab]' },
+        @{ Id = 'other';   Display = 'APP: Visual Studio Code [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab]' }
+    )
+    $existing = @(foreach ($n in $names) {
+        $parsed = ConvertFrom-PDWindowsAppIntuneDisplayName -DisplayName $n.Display
+        [pscustomobject]@{ AppId = $n.Id; DisplayName = $n.Display; AppName = $parsed.AppName; DeployMode = $parsed.DeployMode; Version = $parsed.Version; Created = '' }
+    })
+    # A hand-made app without the "APP: " prefix is never in the list: the parser rejects it.
+    Assert-True (-not (ConvertFrom-PDWindowsAppIntuneDisplayName -DisplayName 'Flameshot').IsWindowsApp) "a hand-made 'Flameshot' is not a PowerDeploy app"
+
+    $dev = Split-PDIntuneExistingApps -ExistingApps $existing -KeyProperty 'AppName' -Name 'Flameshot' -DeployMode 'PUBLIC-DEVELOPMENT'
+    Assert-Equal 'dev-a,dev-b' ((@($dev.SameMode) | ForEach-Object { $_.AppId }) -join ',') 'both commits of the same app in this mode, name in any case'
+    Assert-Equal 'test-1,prod-1' ((@($dev.OtherMode) | ForEach-Object { $_.AppId }) -join ',') 'other modes are listed separately'
+
+    $prod = Split-PDIntuneExistingApps -ExistingApps $existing -KeyProperty 'AppName' -Name ' FlameShot ' -DeployMode 'Production'
+    Assert-Equal 'prod-1' ((@($prod.SameMode) | ForEach-Object { $_.AppId }) -join ',') "Setup's 'Production' matches the parser's 'PRODUCTION'"
+    Assert-Equal 3 @($prod.OtherMode).Count 'the development and testing copies are info only in production'
+    Assert-Equal 0 @(@($prod.SameMode) + @($prod.OtherMode) + @($dev.SameMode) + @($dev.OtherMode) | Where-Object { $_.AppId -eq 'longer' -or $_.AppId -eq 'other' }).Count 'a longer name and another app never match'
+
+    $blank = Split-PDIntuneExistingApps -ExistingApps $existing -KeyProperty 'AppName' -Name '' -DeployMode 'Production'
+    Assert-Equal 0 (@($blank.SameMode).Count + @($blank.OtherMode).Count) 'a blank name matches nothing'
+    $byPrinterKey = Split-PDIntuneExistingApps -ExistingApps $existing -KeyProperty 'PrinterName' -Name 'FlameShot' -DeployMode 'Production'
+    Assert-Equal 0 (@($byPrinterKey.SameMode).Count + @($byPrinterKey.OtherMode).Count) 'Windows app rows have no PrinterName, so the printer rule never matches them'
+}
+
+Add-TestCase 'B54' 'finding existing apps for one Windows app reads the app list through Graph and splits it' {
+    Set-MockGraph -Router {
+        param($Method, $Uri)
+        if ($Method -eq 'Get' -and $Uri -like '*/deviceAppManagement/mobileApps?*') {
+            return (New-MockResponse -Body @{
+                value = @(
+                    @{ '@odata.type' = '#microsoft.graph.win32LobApp'; id = 'f1'; displayName = 'APP: FlameShot [MODE: PUBLIC-DEVELOPMENT] [VER: 5ca13a5]' },
+                    @{ '@odata.type' = '#microsoft.graph.win32LobApp'; id = 'f2'; displayName = 'APP: FlameShot [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab]' },
+                    @{ '@odata.type' = '#microsoft.graph.win32LobApp'; id = 'fp'; displayName = 'APP: FlameShot' },
+                    @{ '@odata.type' = '#microsoft.graph.winGetApp';   id = 'fs'; displayName = 'APP: FlameShot [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab]' },
+                    @{ '@odata.type' = '#microsoft.graph.win32LobApp'; id = 'fx'; displayName = 'APP: FlameShot Portable [MODE: PUBLIC-DEVELOPMENT] [VER: 85300ab]' }
+                )
+            })
+        }
+        return $null
+    }
+
+    $found = Find-PDWindowsAppExistingApps -AppName 'FlameShot' -DeployMode 'PUBLIC-DEVELOPMENT' -AuthContext $script:FakeAuth
+    Assert-Equal 1 @(Get-MockCalls).Count 'one list read'
+    Assert-Equal 'Get' (Get-MockCalls)[0].Method 'reads only'
+    Assert-Equal 'f1,f2' ((@($found.SameMode) | ForEach-Object { $_.AppId } | Sort-Object) -join ',') 'both older commits of the same app in this mode'
+    Assert-Equal 'fp' ((@($found.OtherMode) | ForEach-Object { $_.AppId }) -join ',') 'the production app is info only; the non-Win32 app is never listed'
+    Assert-Like 'APP: FlameShot*' (@($found.SameMode)[0].DisplayName) 'display name carried for the review screen'
+
+    Set-MockGraph -Router { param($Method, $Uri) return (New-MockResponse -Status 403 -Body @{ error = @{ code = 'Forbidden'; message = 'no' } }) }
+    $null = Assert-Throws -Body { Find-PDWindowsAppExistingApps -AppName 'FlameShot' -DeployMode 'PUBLIC-DEVELOPMENT' -AuthContext $script:FakeAuth } -Message 'a list that cannot be read throws, so nothing is created blind'
 }
 
 # ---------------------------------------------------------------------------
