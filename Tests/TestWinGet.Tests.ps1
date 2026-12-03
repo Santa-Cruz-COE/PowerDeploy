@@ -65,6 +65,9 @@ function Assert-NotLike {
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $script:ScriptPath = Join-Path $repoRoot 'Installers\Install-WinGet.ps1'
 if (-not (Test-Path -LiteralPath $script:ScriptPath)) { Write-Host "FATAL: $script:ScriptPath not found"; exit 2 }
+# Invoke-PDWinGetProcess lives in its own file, dot-sourced by Install-WinGet.ps1 and the detection template
+$script:HelperPath = Join-Path $repoRoot 'Installers\Invoke-PDWinGetProcess.ps1'
+if (-not (Test-Path -LiteralPath $script:HelperPath)) { Write-Host "FATAL: $script:HelperPath not found"; exit 2 }
 
 function Get-FunctionAst {
     param([string]$Path, [string]$Name)
@@ -76,7 +79,7 @@ function Get-FunctionAst {
 }
 
 $script:TestWinGetText = (Get-FunctionAst -Path $script:ScriptPath -Name 'TestWinGet').Extent.Text
-$script:HelperText     = (Get-FunctionAst -Path $script:ScriptPath -Name 'Invoke-PDWinGetProcess').Extent.Text
+$script:HelperText     = (Get-FunctionAst -Path $script:HelperPath -Name 'Invoke-PDWinGetProcess').Extent.Text
 $script:PrepText       = (Get-FunctionAst -Path $script:ScriptPath -Name 'PrepWinGetSources').Extent.Text
 
 $script:TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('PowerDeploy-TestWinGetTests-' + [guid]::NewGuid().ToString('N'))
@@ -391,12 +394,46 @@ function Invoke-Prep {
 
 Add-TestCase 'M03' 'One child-process implementation: PrepWinGetSources and TestWinGet both use Invoke-PDWinGetProcess' {
     $text = [System.IO.File]::ReadAllText($script:ScriptPath)
-    Assert-Equal 1 ([regex]::Matches($text, '(?mi)^\s*function Invoke-PDWinGetProcess\b').Count) 'helper defined once'
-    Assert-Equal 1 ([regex]::Matches($text, 'System\.Diagnostics\.ProcessStartInfo').Count) 'one ProcessStartInfo in the file'
+    Assert-Equal 0 ([regex]::Matches($text, '(?mi)^\s*function Invoke-PDWinGetProcess\b').Count) 'Install-WinGet.ps1 no longer defines the helper'
+    Assert-Equal 0 ([regex]::Matches($text, 'System\.Diagnostics\.ProcessStartInfo').Count) 'no ProcessStartInfo left in Install-WinGet.ps1'
+    Assert-Like "*`$InvokePDWinGetProcessScript = Join-Path `$PSScriptRoot 'Invoke-PDWinGetProcess.ps1'*" $text 'helper path built from the script folder'
+    Assert-True ($text -match '(?m)^\s*\.\s+\$InvokePDWinGetProcessScript\s*$') 'Install-WinGet.ps1 dot-sources the helper'
+    $loadAt = $text.IndexOf('. $InvokePDWinGetProcessScript')
+    $firstCall = $text.IndexOf('$Search = Invoke-PDWinGetProcess')
+    Assert-True (($loadAt -ge 0) -and ($loadAt -lt $firstCall)) 'helper loaded before its first call'
+    Assert-True ($text -match '(?s)\.\s+\$InvokePDWinGetProcessScript\s*\}\s*catch\s*\{[^}]*"ERROR"[^}]*Exit 1') 'a missing helper logs an ERROR and exits 1'
+
+    # Exactly one definition across Installers and Templates (Other_Tools\Get-WinGetAppDescription.ps1 has an
+    # unrelated function of the same name and is not part of this check)
+    $definers = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'Installers'), (Join-Path $repoRoot 'Templates') -Filter '*.ps1' -File |
+        Where-Object { [System.IO.File]::ReadAllText($_.FullName) -match '(?mi)^\s*function Invoke-PDWinGetProcess\b' })
+    Assert-Equal 1 $definers.Count ('helper defined once in Installers+Templates (found: {0})' -f (($definers | ForEach-Object { $_.Name }) -join ', '))
+    Assert-Equal 'Invoke-PDWinGetProcess.ps1' $definers[0].Name 'the definition is in Installers\Invoke-PDWinGetProcess.ps1'
+    Assert-Equal 1 ([regex]::Matches([System.IO.File]::ReadAllText($script:HelperPath), 'System\.Diagnostics\.ProcessStartInfo').Count) 'one ProcessStartInfo in the helper file'
+
+    # The helper file only defines the function: nothing runs when it is dot-sourced
+    $helperAst = [System.Management.Automation.Language.Parser]::ParseFile($script:HelperPath, [ref]$null, [ref]$null)
+    $topLevel = @($helperAst.EndBlock.Statements)
+    Assert-Equal 1 $topLevel.Count 'one top-level statement in the helper file'
+    Assert-True ($topLevel[0] -is [System.Management.Automation.Language.FunctionDefinitionAst]) 'that statement is the function definition'
     Assert-Equal 1 ([regex]::Matches($text, '(?m)^\$WinGetSourceTimeoutSec = 300\r?$').Count) 'source limit 300, set once'
     Assert-Like '*Invoke-PDWinGetProcess*-TimeoutSec $WinGetTestTimeoutSec*' $script:TestWinGetText 'TestWinGet uses the helper'
     Assert-Like '*Invoke-PDWinGetProcess*-TimeoutSec $WinGetSourceTimeoutSec*' $script:PrepText 'PrepWinGetSources uses the helper'
     Assert-True ($script:PrepText -notmatch '&\s*\$winget') 'no direct winget call left in PrepWinGetSources'
+}
+
+Add-TestCase 'M04' 'Install-WinGet.ps1 without Invoke-PDWinGetProcess.ps1 beside it logs an ERROR and exits 1' {
+    # A copy of the script alone in a temp folder stops at the dot-source, before the main body runs
+    $dir = Join-Path $script:TempRoot 'no-helper'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $copy = Join-Path $dir 'Install-WinGet.ps1'
+    Copy-Item -LiteralPath $script:ScriptPath -Destination $copy
+    $work = Join-Path $dir 'work'
+    $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $out = & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $copy -WorkingDirectory $work 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    Assert-Equal 1 $code "exit code (output: $out)"
+    Assert-Like '*`[ERROR`] SCRIPT: Install-WinGet.ps1 | Could not load *Invoke-PDWinGetProcess.ps1*' $out 'ERROR logged'
 }
 
 Add-TestCase 'P01' 'Source calls succeed: reset --force then update, exit codes logged, no output, no error' {

@@ -29,6 +29,18 @@ $ThisFileName = $MyInvocation.MyCommand.Name
 # One copy of the WinGet check/install code, shared with the installers. This script lives in <repo>\Templates.
 $InstallWinGetScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Installers\Install-WinGet.ps1'
 
+# Shared helper that runs a WinGet command with a time limit and no prompts (also used by Install-WinGet.ps1)
+$InvokePDWinGetProcessScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Installers\Invoke-PDWinGetProcess.ps1'
+
+# Time limit for the "winget list" call in WinGet detection. A healthy list finishes in seconds. Intune processes
+# no other app until a detection returns, so a list that hangs (a prompt, a stalled source) would stall the whole
+# Enrollment Status Page. A timed-out list counts as not detected, so the installer runs.
+$WinGetListTimeoutSec = 300
+
+# Allowed WinGet package IDs for detection. The ID is put into a child PowerShell command line, so anything outside
+# letters, digits and . _ + - is rejected rather than escaped. \z (not $) so a trailing newline cannot slip through.
+$WinGetAppIdPattern = '^[A-Za-z0-9][A-Za-z0-9._+-]*\z'
+
 # Make sure log path is clean because AppToDetect could be anything
 
 $inputString = $AppToDetect
@@ -269,6 +281,20 @@ Function Detect--WinGetApplicationInstalled {
 
     }
 
+    if ([string]$AppID -notmatch $WinGetAppIdPattern) {
+
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | AppID '$AppID' is not a valid WinGet package ID (allowed: letters, digits and . _ + -). Treating as not detected." "ERROR"
+        Return 1
+
+    }
+
+    if (-not (Get-Command -Name 'Invoke-PDWinGetProcess' -CommandType Function -ErrorAction SilentlyContinue)) {
+
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Could not load $InvokePDWinGetProcessScript ($InvokePDWinGetProcessLoadError). Treating as not detected." "ERROR"
+        Return 1
+
+    }
+
     # Check if WinGet is installed
     Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) |Checking if WinGet is installed..."
 
@@ -294,20 +320,31 @@ Function Detect--WinGetApplicationInstalled {
     $Result = $null
     Try {
 
-        $Result = & $Winget list $AppID -e
+        # Same helper as Install-WinGet: child process with stdin closed (a prompt reads end-of-input) and a time
+        # limit. The helper logs WinGet's output lines. One source only: winget community IDs always contain a
+        # "." (Publisher.Package), Microsoft Store product IDs (such as 9WZDNCRFJ3PZ) never do.
+        if ($AppID -like '*.*') { $ListSource = 'winget' } else { $ListSource = 'msstore' }
+        $List = Invoke-PDWinGetProcess -WinGetPath $WinGet -Arguments "list --id $AppID --exact --source $ListSource --accept-source-agreements --disable-interactivity" -TimeoutSec $WinGetListTimeoutSec
 
-        Foreach ($line in $result){Write-Log "WinGet List: $line"}
-
-        if($result -eq $null){
-            Throw "No returned valued when running: $WinGet List $AppID -e"
-        }
-        
-        if(!($Result -like "No installed package found matching input criteria.")){
+        if ($List.TimedOut) {
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | winget list timed out after $($WinGetListTimeoutSec)s. Treating $AppID as not detected (the installer will run)." "WARNING"
+            $Result = 1
+        } elseif ($List.ExitCode -eq -1978335212) {
+            # 0x8A150014 = no installed package found: the normal "not installed" answer
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID NOT detected (no installed package found)." "WARNING"
+            $Result = 1
+        } elseif ($List.ExitCode -ne 0) {
+            Write-Log ("SCRIPT: {0} | FUNCTION: {1} | END | winget list failed with exit code {2} (0x{2:X8}). Treating {3} as not detected." -f $ThisFileName, $MyInvocation.MyCommand.Name, $List.ExitCode, $AppID) "ERROR"
+            $Result = 1
+        } elseif ([string]$List.Output -match 'No installed package found') {
+            # Exit code 0 with the "not found" text: still not installed
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | winget list exited with code 0 but reported no installed package. Application $AppID NOT detected." "WARNING"
+            $Result = 1
+        } else {
+            # With --id --exact, exit code 0 means a match was found. The ID is not required in the output text:
+            # WinGet can shorten long IDs in its table, and that must not turn an installed app into "not detected".
             Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID detected!" "SUCCESS"
             $Result = 0
-        }else{
-            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID NOT detected!" "WARNING"
-            $Result =  1
         }
 
     } Catch {
@@ -535,6 +572,16 @@ Function Detect--CIM {
     }
 
 }
+
+# Load Invoke-PDWinGetProcess. If it is missing or fails to load, Detect--WinGetApplicationInstalled logs an
+# ERROR and reports not detected; the other detection methods do not need it.
+$InvokePDWinGetProcessLoadError = $null
+try {
+    . $InvokePDWinGetProcessScript
+} catch {
+    $InvokePDWinGetProcessLoadError = $_
+}
+
 ##########
 ## Main ##
 ##########
