@@ -1,6 +1,5 @@
-# This is a modified version of the Check/Install WinGet script and is to be used for running detections on InTune.
-
-# TODO: Have this script use local repo WinGet functions?
+# App detection script. Runs from the local repo: Intune detection reaches it through a generated Git-Runner,
+# and the installers call it directly. WinGet detection checks/installs WinGet with Installers\Install-WinGet.ps1.
 
 ## Vars
 
@@ -26,6 +25,21 @@ $forcemachinecontext=$false
 $LocalRepoPath = "$WorkingDirectory\$RepoNickName"
 $LogRoot = "$WorkingDirectory\Logs\Detection_Logs"
 $ThisFileName = $MyInvocation.MyCommand.Name
+
+# One copy of the WinGet check/install code, shared with the installers. This script lives in <repo>\Templates.
+$InstallWinGetScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Installers\Install-WinGet.ps1'
+
+# Shared helper that runs a WinGet command with a time limit and no prompts (also used by Install-WinGet.ps1)
+$InvokePDWinGetProcessScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Installers\Invoke-PDWinGetProcess.ps1'
+
+# Time limit for the "winget list" call in WinGet detection. A healthy list finishes in seconds. Intune processes
+# no other app until a detection returns, so a list that hangs (a prompt, a stalled source) would stall the whole
+# Enrollment Status Page. A timed-out list counts as not detected, so the installer runs.
+$WinGetListTimeoutSec = 300
+
+# Allowed WinGet package IDs for detection. The ID is put into a child PowerShell command line, so anything outside
+# letters, digits and . _ + - is rejected rather than escaped. \z (not $) so a trailing newline cannot slip through.
+$WinGetAppIdPattern = '^[A-Za-z0-9][A-Za-z0-9._+-]*\z'
 
 # Make sure log path is clean because AppToDetect could be anything
 
@@ -200,592 +214,6 @@ function Test-PathSyntaxValidity {
 
 }
 
-Function TestWinGet {
-
-    Try {
-
-        Write-Log "Current WinGet command: $WinGet"
-        $whoami = [Environment]::UserName
-        Write-Log "Current user: $whoami"
-        Write-Log "Running test..."
-        #& $WinGet --info --accept-source-agreements| out-null
-        & $winget search "7zip.7zip" --accept-source-agreements | out-null # this function will force accept of source agreements
-        Write-Log "WinGet working at target destination."
-        Return $True
-
-    } catch {
-
-        Write-Log "WinGet not working. Error: $_" "WARNING"
-        Return "WinGet not working. Error: $_"
-
-    }
-
-
-}
-
-# TODO: Could I just use the pre-existing script for WinGet install or does this script really need to be fully independent?
-Function Check-WinGet{
-
-    # TODO: I should turn this into sub-functions...
-
-    #$NeedToInstallWinGet = $False
-
-
-    # Determine if/where WinGet is 
-    
-    # Default path
-        Write-Log "--- Checking if WinGet exists in PATH ---"
-        Try {
-
-            $winget = "winget.exe"
-            $Test = TestWinGet
-            if ($Test -ne $True){Throw $Test}
-
-
-        } Catch {
-
-            Write-Log "WinGet not accessible via path. Error: $_"
-            # Write-Log "Assumed that it is not installed. Proceeding to install."
-            # $NeedToInstallWinGet = $True
-        }
-
-    # Program Files location
-        Write-Log "--- Checking if WinGet exists in Program Files location ---"
-        $WinGetSystemFilesLocation = $Null
-        $ProgramFilesLocationSuccess = $False
-        Try {
-
-                $resolveWingetPath = Resolve-Path "C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe"
-                
-                if ($resolveWingetPath) {
-                    $wingetPath = $resolveWingetPath[-1].Path
-                    $wingetPath = $wingetPath + "\winget.exe"
-                    Write-Log "Found WinGet path: $wingetPath"
-                    $winget = $wingetPath
-
-                    $Test = TestWinGet
-                    if ($Test -ne $True){Throw $Test} else {
-
-                        Write-Log "WinGet is present and working in Program Files at: $winget"
-                        $WinGetSystemFilesLocation = $Winget
-                        $ProgramFilesLocationSuccess = $True
-
-                    }
-
-                
-                } else {
-
-                    Throw "Could not resolve WinGet path."
-
-                }
-
-        } Catch {
-
-            Write-Log "WinGet at Program Files location could not be used. This could be because access to the path was denied. Return message: $_" "WARNING"
-
-        }
-
-    # AppData location
-        Write-Log "--- Checking if WinGet exists in an AppData location ---"
-        $AppDataLocationSuccess = $False
-        $AppDataSuccessfulPaths = @()
-        Try {
-
-            # Paths to test
-            $WinGetPaths = @(
-                "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe",
-                "$env:LOCALAPPDATA\Microsoft\WindowsApps\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\winget.exe"
-            )
-
-            ForEach ($WinGetPath in $WinGetPaths) {
-
-                Write-Log "Testing WinGet path at: $WinGetPath"
-                
-                Try {
-
-                    if (Test-Path ($WinGetPath)) {
-
-                        Write-Log "Confirmed WinGet exists at: $WinGetPath"
-                        Write-Log "Now checking if this path is callable"
-
-                        $WinGet = $WinGetPath
-                        $Test = TestWinGet
-                        if ($Test -ne $True){
-                            
-                            Throw "WinGet found at $WinGetPath but not working: $Test"
-                        
-                        } else {
-
-                            Write-Log "Confirmed this path for WinGet is callable: $WinGetPath"
-                            $AppDataSuccessfulPaths += $WinGetPath
-                            $AppDataLocationSuccess = $True
-
-                        }
-
-
-                    } else {
-
-                        Throw "Could not find WinGet at $WinGetPath"
-                    }
-
-                } Catch {
-
-                    Write-Log "Could not use path: $WinGetPath"
-                    Write-Log "Error received: $_"
-
-                }
-
-
-
-            }
-
-            if ($AppDataLocationSuccess -eq $False){
-
-                Throw "No successful paths"
-
-            } else {
-
-                Write-Log "Here are your successful AppData paths for WinGet: $AppDataSuccessfulPaths"
-
-            }
-        } Catch {
-
-            Write-Log "Could not resolve any AppData paths for WinGet. Error message: $_" "WARNING"
-
-        }
-
-    # NEEDS TESTING
-    # This snippet will attempt to have WinGet run as System. Currently can't fully test because a bunch of Microsoft services are offline (10/29/25)
-        <#
-        Write-Log "--- Attempting to run as System ---"
-
-        # TODO: I need to add proper logging
-        $RunAsSystemSuccess = $False
-        Try {
-
-            Write-Log "Installing module: Invoke-CommandAs"
-            Write-Log "Installing pre-reqs first."
-
-            # Check your current PowerShellGet version
-            $CurrentPSgetVer = Get-Module -Name PowerShellGet -ListAvailable | Select-Object "Version"
-            Write-Log "Current PowerShellGet version: $CurrentPSgetVer"
-
-            # Update PowerShellGet
-            Write-Log "Attempting to update PowerShellGet"
-            Install-Module -Name PowerShellGet -Force -AllowClobber
-
-            Write-Log "Installing NuGet" # TODO: I should see if I can swap this out with the dedicated function
-            # 1) Install NuGet package provider silently if missing
-            if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-                Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Confirm:$false
-            } else { Write-Log "NuGet already present"}
-
-            Write-Log "Trusting PowerShell Gallery"
-            # 2) Trust the PowerShell Gallery to avoid the "Untrusted repository" prompt
-            if ((Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue).InstallationPolicy -ne 'Trusted') {
-                Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-            } else {Write-Log "PowerShell Gallery already trusted"}
-
-            Write-Log "Installing module: Invoke-CommandAs"
-            # 3) Install the module without prompts
-            # Use -Scope CurrentUser if you don't have admin rights; otherwise AllUsers is fine.
-            Install-Module -Name Invoke-CommandAs -Repository PSGallery -Force -Confirm:$false -Scope AllUsers
-
-            Write-Log "Attempting to test if WinGet runs" # NEEDS TESTING. Really just need to figure out how to pass vars in and out of this script block.
-
-            Invoke-CommandAs -ScriptBlock {
-
-                    Try {
-
-                        Write-Log "Current WinGet command: $WinGet"
-                        $whoami = [Environment]::UserName
-                        Write-Log "Current user: $whoami"
-                        Write-Log "Running test..."
-                        #& $WinGet --info --accept-source-agreements| out-null
-                        & $winget search "7zip.7zip" --accept-source-agreements | out-null # this function will force accept of source agreements
-                        Write-Log "WinGet working at target destination."
-                        Return $True
-
-                    } catch {
-
-                        Write-Log "WinGet not working. Error: $_" "WARNING"
-                        Return "WinGet not working. Error: $_"
-
-                    }
-            
-            
-            } -AsSystem
-
-            if ($LASTEXITCODE -ne 0) { Throw $LASTEXITCODE}
-
-        } Catch {
-
-            Write-Log "Failed to use Invoke-CommandAs. Error: $_"
-
-        }
-        #>
-
-    # NEEDS TESTING
-    # Another snippet that runs as logged in user instead of script runner.
-        <#
-    
-        Write-Log "--- Attempting to run as Windows User ($LoggedInUser) ---"
-
-        $RunAsWindowsUserSuccess = $False
-        Try {
-
-            Write-Log "Installing module: Invoke-CommandAs"
-            Write-Log "Installing pre-reqs first."
-
-            Write-Log "Installing NuGet"
-            # 1) Install NuGet package provider silently if missing
-            if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-                Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Confirm:$false
-            } else { Write-Log "NuGet already present"}
-
-            Write-Log "Trusting PowerShell Gallery"
-            # 2) Trust the PowerShell Gallery to avoid the "Untrusted repository" prompt
-            if ((Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue).InstallationPolicy -ne 'Trusted') {
-                Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-            } else {Write-Log "PowerShell Gallery already trusted"}
-
-            Write-Log "Installing module: Invoke-CommandAs"
-            # 3) Install the module without prompts
-            # Use -Scope CurrentUser if you don't have admin rights; otherwise AllUsers is fine.
-            Install-Module -Name Invoke-CommandAs -Repository PSGallery -AcceptLicense -Force -Confirm:$false -Scope AllUsers
-
-
-            Write-Log "Attempting to test if WinGet runs" # NEEDS TESTING
-            Invoke-CommandAs -ScriptBlock { TestWinGet } -AsUser $LoggedInUser
-
-
-            if ($LASTEXITCODE -ne 0) { Throw $LASTEXITCODE}
-
-        } Catch {
-
-            Write-Log "Failed to use Invoke-CommandAs. Error: $_"
-
-        }
-
-        #>
-
-    # Return failure if nothing works so far
-        if ($AppDataLocationSuccess -eq $False -and $ProgramFilesLocationSuccess -eq $False -and $RunAsSystemSuccess -eq $False){
-
-            Write-Log "No Successful intances of WinGet found." "WARNING"
-            Return "Failure"
-
-        }
-
-    #Determine if running in system or user context
-    Write-Log "--- Checking if script is being ran as System or User ---"
-    Try {
-    
-        if ($env:USERNAME -like "*$env:COMPUTERNAME*" -or $forcemachinecontext -eq $true -or $scriptUser -eq "NT AUTHORITY\SYSTEM") {
-            Write-Log "Running in System Context"
-            $Context = "Machine"
-
-            if($ProgramFilesLocationSuccess -eq $True){
-
-                # Use Program Files location
-                Write-Log "Using ProgramFiles location..."
-                $WinGet = $WinGetSystemFilesLocation
-
-            } else {
-
-                Write-Log "ProgramFiles location not available" "WARNING"
-                Throw "ProgramFiles location not available"
-
-
-            }
-
-
-
-        } else {
-
-            Write-Log "Running in User Context"
-            $Context = "User"
-
-
-            if ($AppDataLocationSuccess -eq $True){
-            
-                # Use AppData location primarily...
-                Write-Log "Using AppData location..."
-                $winget = $AppDataSuccessfulPaths[0] 
-
-            } elseif ($ProgramFilesLocationSuccess -eq $True){
-
-                # Use ProgramFiles location secondarily...
-                Write-Log "Using ProgramFiles location..."
-                $winget = $WinGetSystemFilesLocation
-
-            } else {
-
-                # Return error if neither are available...
-                Write-Log "Neither AppData not ProgamFiles location are available." "WARNING"
-                Throw "Neither AppData not ProgamFiles location are available." 
-
-            }
-
-        }
-
-        Write-Log "Final WinGet path: $WinGet"
-        Write-Log "Running final check if winget works"
-        # Final check?
-        $Test = TestWinGet
-        if ($Test -ne $True){ 
-
-            return "Failure"
-
-        } else {
-
-            return $WinGet
-        }
-
-    } Catch {
-
-        Write-Log "Could not get WinGet running in config for $context context. Error: $_" "WARNING"
-        return "Failure"
-
-    }
-
-    
-
-    # default
-    #$winget = "winget.exe"
-
-
-
-    ###
-    # Write-Log "We are going to pretend that WinGet is not working for testing purposes." "WARNING"
-    # $Result = $False
-    ###
-
-    
-
-}
-
-Function CheckAndInstall-NuGet{
-
-    Write-Log "Installing NuGet"
-    # 1) Install NuGet package provider silently if missing
-    if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Confirm:$false
-    } else { Write-Log "NuGet already present"}
-
-    Write-Log "Trusting PowerShell Gallery"
-    # 2) Trust the PowerShell Gallery to avoid the "Untrusted repository" prompt
-    if ((Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue).InstallationPolicy -ne 'Trusted') {
-        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-    } else {Write-Log "PowerShell Gallery already trusted"}
-
-}
-
-# This is an independent install-winget function to be used in InTune detection scripts or otherwise without having to access the full repo for the sake of full modularity
-# TODO: Is it possible to have this function use a local repo instead of redoing everything here?
-Function Install-WinGet {
-
-    # Method 1
-    Function Install-WinGet-1-AsherotoScript{
-
-        # METHOD: Asheroto installer script
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        # Pre Reqs
-        Write-Log "Running pre-reqs"
-        CheckAndInstall-NuGet
-
-        Try{
-
-            Write-Log "Now installing WinGet via Asheroto script"
-            Install-Script -Name winget-install -Force -Scope CurrentUser 2>&1
-            # Refresh environment variables
-            Start-Sleep 3
-            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-            Start-Sleep 3
-            #$result = 
-            winget-install -force # More options to try: https://github.com/asheroto/winget-install
-            #ForEach ($line in $result) { Write-Log "WINGET-INSTALL: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
-
-            Write-Log "WinGet installed successfully."
-
-        } Catch {
-            
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-
-        # Start-Sleep -Seconds 5
-        # $winget = Get-WingetPath
-    }
-
-    # Method 2
-    Function Install-WinGet-2-Offline-installer--Add-AppxProvisionedPackage-Online{
-        # TODO: NEEDS TESTING
-        # METHOD: Offline-installer--Add-AppxProvisionedPackage-Online 
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        try {
-
-            Write-Log "Attempting to provision App Installer (offline)..."
-            $temp = join-path $WorkingDirectory "Temp\AppInstaller"
-            #y$temp = Join-Path $env:TEMP "AppInstaller"
-            $Temp
-            Write-Log 'Attempting to do this: New-Item $temp @newItemSplat'
-            New-Item -path $temp -ItemType "Directory" -Force
-            Write-Log 'Attempting to do this: $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"'
-            $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
-            
-            # Use official shortlink which redirects to the current App Installer bundle
-            Write-Log 'Invoking web requesty'
-            $url = "https://aka.ms/getwinget"
-            Invoke-WebRequest -Uri $url -OutFile $bundle -UseBasicParsing
-
-            Add-AppxProvisionedPackage -Online -PackagePath $bundle -SkipLicense | Out-Null
-            Write-Log "Provisioned App Installer."
-
-        } catch {
-
-            #throw "Provisioning failed: $($_.Exception.Message)"
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-
-    }
-
-    # Method 3
-    Function Install-WinGet-3-AppXpackage-latestWingetMsixBundle{
-    
-        # TODO: NEEDS TESTING
-        # AppXpackage from latestWingetMsixBundle. SOURCE: https://stackoverflow.com/questions/74166150/install-winget-by-the-command-line-powershell
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        Try {
-            $progressPreference = 'silentlyContinue'
-            $latestWingetMsixBundleUri = $(Invoke-RestMethod https://api.github.com/repos/microsoft/winget-cli/releases/latest).assets.browser_download_url | Where-Object {$_.EndsWith(".msixbundle")}
-            $latestWingetMsixBundle = $latestWingetMsixBundleUri.Split("/")[-1]
-            Write-Log "Downloading winget to artifacts directory..."
-            Invoke-WebRequest -Uri $latestWingetMsixBundleUri -OutFile "./$latestWingetMsixBundle"
-            Invoke-WebRequest -Uri https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx -OutFile Microsoft.VCLibs.x64.14.00.Desktop.appx
-            Add-AppxPackage Microsoft.VCLibs.x64.14.00.Desktop.appx
-            Add-AppxPackage $latestWingetMsixBundle
-        } Catch {
-
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-    }
-
-    # Method 4
-    Function Install-WinGet-4-OfficialMethod{
-
-        # TODO: NEEDS TESTING
-        # Use official MS Sandbox snippet (modified): https://learn.microsoft.com/en-us/windows/package-manager/winget/#install-winget
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-        
-        # Pre Reqs?
-        Write-Log "Running pre-reqs"
-        CheckAndInstall-NuGet
-        
-        Try {
-            
-            $progressPreference = 'silentlyContinue'
-            Write-Log "Installing WinGet PowerShell module from PSGallery..."
-            # Install-PackageProvider -Name NuGet -Force | Out-Null
-            Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
-            # Write-Host "Using Repair-WinGetPackageManager cmdlet to bootstrap WinGet..."
-            # Repair-WinGetPackageManager -AllUsers
-            # Write-Host "Done."
-            
-        } Catch {
-
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-
-    }
-
-    ## Main Mini ##
-    $InstallSuccess = $False
-    $Counter = 0
-    $MethodsToUse = @()
-    $methods = Get-Command -CommandType Function -Name "Install-WinGet-*" | Select-Object -ExpandProperty Name
-    $methods | ForEach-Object {$MethodsToUse+=$_}
-    $max = $MethodsToUse.count
-    $counterMax = $max
-
-    # Run each WinGet install method until success
-    Do {
-
-        $TargetMethod = $MethodsToUse[$Counter]
-
-        Try {
-
-
-            Write-Log "--- Now doing: $TargetMethod ---"
-
-            Write-Log "Killing WinGet processes..." # This may not be necessary
-            Get-Process winget, AppInstallerCLI -ErrorAction SilentlyContinue | Stop-Process -Force
-            Get-Process msiexec -ErrorAction SilentlyContinue | Stop-Process -Force
-            taskkill /IM winget.exe /T /F
-            taskkill /IM AppInstallerCLI.exe /T /F
-
-            Write-Log "Now running method $TargetMethod"
-            & $TargetMethod
-
-            Write-Log "Resolving path of WinGet"
-            $WinGet = Check-WinGet
-
-            Write-Log "Testing method: $TargetMethod"
-            $result = Check-WinGet
-            If ($result -eq $True) {
-                $InstallSuccess -eq $True
-            } else {
-                Throw $Result
-            }
-
-        } Catch {
-
-            Write-Log "Failed at install winget method: $TargetMethod with the following error: $_" "WARNING"
-
-        }
-
-        $Counter++
-        Write-Log "Counter: $counter / $counterMax"
-
-    } while ($InstallSuccess -eq $False -and $counter -ne $counterMax) 
-
-
-    If($InstallSuccess -eq $False){
-
-        Write-Log "Could not install WinGet" "ERROR"
-        Exit 1
-
-    } else {
-
-        Write-Log "--- Install of WinGet reported success by using method: $TargetMethod ---"
-
-    }
-
-
-    # Post-Install
-
-        # Prep sources (first-run) and install packages
-        Write-Log "Prepping WinGet source"
-        $result = & $winget source reset --force | Out-String
-        ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
-        $result = & $winget source update | Out-String
-        ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
-
-    Write-Log "Install success"
-    Return $WinGet
-
-}
-
 function Detect--MSI-ApplicationInstalled {
 
     if ($DisplayName -eq $null -or $DisplayName -eq ""){
@@ -853,26 +281,34 @@ Function Detect--WinGetApplicationInstalled {
 
     }
 
+    if ([string]$AppID -notmatch $WinGetAppIdPattern) {
+
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | AppID '$AppID' is not a valid WinGet package ID (allowed: letters, digits and . _ + -). Treating as not detected." "ERROR"
+        Return 1
+
+    }
+
+    if (-not (Get-Command -Name 'Invoke-PDWinGetProcess' -CommandType Function -ErrorAction SilentlyContinue)) {
+
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Could not load $InvokePDWinGetProcessScript ($InvokePDWinGetProcessLoadError). Treating as not detected." "ERROR"
+        Return 1
+
+    }
+
     # Check if WinGet is installed
     Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) |Checking if WinGet is installed..."
 
-    $WinGet = Check-WinGet
+    # Install-WinGet.ps1 checks WinGet, installs it if needed, and with -ReturnWinGetPath returns its path as the
+    # last pipeline value (it writes its own log under Logs\Installer_Logs). Take only that value, so its other
+    # output can't join this function's return value and make "$Detect -eq 0" fail. Same call as the installers.
+    # Install-WinGet.ps1 fails only with "Exit 1". On success it returns (no exit), so LASTEXITCODE then holds the
+    # last native command's code: reset it first so an older 1 can't count as a failure.
+    $global:LASTEXITCODE = 0
+    $WinGet = & $InstallWinGetScript -ReturnWinGetPath:$True -WorkingDirectory $WorkingDirectory | Select-Object -Last 1
+    if ($LASTEXITCODE -eq 1 -or [string]::IsNullOrWhiteSpace([string]$WinGet) -or $WinGet -eq "Failure"){
 
-    # If check failed...
-    if ($WinGet -eq "Failure"){
-        
-        # ...Attempt to install WinGet...
-        Write-Log "Failed to confirm WinGet is installed and working. Now proceeding to attempt installing WinGet." "WARNING"
-        
-        Install-WinGet
-        
-        $WinGet = Check-WinGet
-        if ($WinGet -eq "Failure"){
-
-            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Failed to confirm WinGet is working after installation. Please investigate." "ERROR"
-            Return 1
-
-        }
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Could not verify or install WinGet (exit code: $LASTEXITCODE, returned: $WinGet). Check the Install-WinGet log." "ERROR"
+        Return 1
 
     }
 
@@ -884,20 +320,31 @@ Function Detect--WinGetApplicationInstalled {
     $Result = $null
     Try {
 
-        $Result = & $Winget list $AppID -e
+        # Same helper as Install-WinGet: child process with stdin closed (a prompt reads end-of-input) and a time
+        # limit. The helper logs WinGet's output lines. One source only: winget community IDs always contain a
+        # "." (Publisher.Package), Microsoft Store product IDs (such as 9WZDNCRFJ3PZ) never do.
+        if ($AppID -like '*.*') { $ListSource = 'winget' } else { $ListSource = 'msstore' }
+        $List = Invoke-PDWinGetProcess -WinGetPath $WinGet -Arguments "list --id $AppID --exact --source $ListSource --accept-source-agreements --disable-interactivity" -TimeoutSec $WinGetListTimeoutSec
 
-        Foreach ($line in $result){Write-Log "WinGet List: $line"}
-
-        if($result -eq $null){
-            Throw "No returned valued when running: $WinGet List $AppID -e"
-        }
-        
-        if(!($Result -like "No installed package found matching input criteria.")){
+        if ($List.TimedOut) {
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | winget list timed out after $($WinGetListTimeoutSec)s. Treating $AppID as not detected (the installer will run)." "WARNING"
+            $Result = 1
+        } elseif ($List.ExitCode -eq -1978335212) {
+            # 0x8A150014 = no installed package found: the normal "not installed" answer
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID NOT detected (no installed package found)." "WARNING"
+            $Result = 1
+        } elseif ($List.ExitCode -ne 0) {
+            Write-Log ("SCRIPT: {0} | FUNCTION: {1} | END | winget list failed with exit code {2} (0x{2:X8}). Treating {3} as not detected." -f $ThisFileName, $MyInvocation.MyCommand.Name, $List.ExitCode, $AppID) "ERROR"
+            $Result = 1
+        } elseif ([string]$List.Output -match 'No installed package found') {
+            # Exit code 0 with the "not found" text: still not installed
+            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | winget list exited with code 0 but reported no installed package. Application $AppID NOT detected." "WARNING"
+            $Result = 1
+        } else {
+            # With --id --exact, exit code 0 means a match was found. The ID is not required in the output text:
+            # WinGet can shorten long IDs in its table, and that must not turn an installed app into "not detected".
             Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID detected!" "SUCCESS"
             $Result = 0
-        }else{
-            Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Application $AppID NOT detected!" "WARNING"
-            $Result =  1
         }
 
     } Catch {
@@ -1125,6 +572,16 @@ Function Detect--CIM {
     }
 
 }
+
+# Load Invoke-PDWinGetProcess. If it is missing or fails to load, Detect--WinGetApplicationInstalled logs an
+# ERROR and reports not detected; the other detection methods do not need it.
+$InvokePDWinGetProcessLoadError = $null
+try {
+    . $InvokePDWinGetProcessScript
+} catch {
+    $InvokePDWinGetProcessLoadError = $_
+}
+
 ##########
 ## Main ##
 ##########
