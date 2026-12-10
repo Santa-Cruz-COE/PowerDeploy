@@ -147,9 +147,9 @@
     "UninstallType": "All"
   },  
   {
-    "ApplicationName": "Node.js",
+    "ApplicationName": "PuTTY",
     "InstallMethod": "WinGet",
-    "WinGetID": "OpenJS.NodeJS"
+    "WinGetID": "XPFNZKSKLBP7RJ"
   }
   ]
 }

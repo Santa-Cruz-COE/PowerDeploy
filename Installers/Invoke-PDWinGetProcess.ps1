@@ -1,5 +1,6 @@
 # Invoke-PDWinGetProcess: the one way PowerDeploy runs a WinGet command with a time limit and no prompts.
-# Dot-sourced by Installers\Install-WinGet.ps1 and Templates\Detection-Script-Application_TEMPLATE.ps1.
+# Dot-sourced by Installers\Install-WinGet.ps1, Installers\General_WinGet_Installer.ps1 and
+# Templates\Detection-Script-Application_TEMPLATE.ps1.
 # Defines the function only; nothing runs when this file is dot-sourced. The caller must define
 # Write-Log([string]$Message, [string]$Level = "INFO").
 

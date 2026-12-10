@@ -6,6 +6,17 @@ TODO
 #>
 <#
 
+Sources
+The WinGet source is chosen from the shape of -AppID, the same rule the app detection template uses:
+- IDs that contain a "." (Publisher.Package, for example Google.Chrome) install from the "winget" source.
+- Dotless IDs are Microsoft Store product IDs (for example 9WZDNCRFJ3PZ) and install from the "msstore" source.
+  Microsoft Store packages cannot be pinned to a version (WinGet shows their version as "Unknown"), so a dotless
+  -AppID together with -Version stops with an error.
+-AppID must match ^[A-Za-z0-9][A-Za-z0-9._+-]*$ (it is put into WinGet command lines).
+
+#>
+<#
+
 Notes
 Requires: PowerShellGet module 
 
@@ -75,6 +86,14 @@ $RepoRoot = Split-Path -Path $PSScriptRoot -Parent
 $InstallWinGetScript = "$RepoRoot\Installers\Install-WinGet.ps1"
 
 $InstallSuccess = $False
+
+# Time limit for each "winget list" detection call. A list call waiting on a source-agreement prompt once hung
+# forever and blocked Autopilot ESP; on timeout the app counts as not detected.
+$WinGetListTimeoutSec = 300
+
+# Same AppID pattern as the app detection template ($WinGetAppIdPattern). AppID goes into WinGet command lines,
+# including the child command line built by Invoke-PDWinGetProcess, so nothing else is allowed.
+$WinGetAppIdPattern = '^[A-Za-z0-9][A-Za-z0-9._+-]*\z'
 
 #################
 ### Functions ###
@@ -224,17 +243,24 @@ function WinGet-Detect{ # TODO: I may replace this function. I have a whole scri
     Write-Log "FUNCTION: $($MyInvocation.MyCommand.Name) | Checking if app $ID is installed"
 
     # May want to remove the --exact if it causes issues
-    $result = & $winget list --id "$ID" --exact --disable-interactivity --accept-source-agreements --source winget 2>&1#| Out-String
-    ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
+    # Runs through Invoke-PDWinGetProcess: child process, stdin closed (a prompt reads end-of-input), time limit.
+    # The helper logs WinGet's output lines itself.
+    $List = Invoke-PDWinGetProcess -WinGetPath $WinGet -Arguments "list --id $ID --exact --disable-interactivity --accept-source-agreements --source $WinGetSource" -TimeoutSec $WinGetListTimeoutSec
+    if ($List.TimedOut) {
+        Write-Log "FUNCTION: $($MyInvocation.MyCommand.Name) | winget list timed out after $($WinGetListTimeoutSec)s. Treating $ID as not detected." "WARNING"
+        return $false
+    }
+    $result = $List.Lines
 
-    if ($result -match "$ID") {
+    # The ID and version are matched as literal text: IDs may contain "+" (e.g. Microsoft.VCRedist.2015+.x64), which is a regex quantifier.
+    if ($result -match [regex]::Escape([string]$ID)) {
         Write-Log "FUNCTION: $($MyInvocation.MyCommand.Name) | Installation detected of $ID"
 
         if ($Version -ne $null){
 
             Write-Log "FUNCTION: $($MyInvocation.MyCommand.Name) | Now checking if local install is version: $Version"
 
-            if ($result -match $Version) {
+            if ($result -match [regex]::Escape([string]$Version)) {
                 Write-Log "FUNCTION: $($MyInvocation.MyCommand.Name) | Specific version $Version detected"
                 return $true
             } else {
@@ -374,14 +400,14 @@ Function Validate-WinGet-Search{
 
     if ($null -eq $Version){
 
-        $result = & $winget show --id $AppId --exact --disable-interactivity --accept-source-agreements --source winget 2>&1 | Out-String
+        $result = & $winget show --id $AppId --exact --disable-interactivity --accept-source-agreements --source $WinGetSource 2>&1 | Out-String
         ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
 
 
     } else {
 
         Write-Log "Version $Version requested, checking if that exists as well"
-        $result = & $winget show --id $AppId --version $Version --exact --disable-interactivity --accept-source-agreements --source winget 2>&1 | Out-String
+        $result = & $winget show --id $AppId --version $Version --exact --disable-interactivity --accept-source-agreements --source $WinGetSource 2>&1 | Out-String
         ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
 
     }
@@ -446,6 +472,16 @@ Write-Log ""
 Write-Log "NOTE: WinGet logs generally stored here: %LOCALAPPDATA%\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
 Write-Log ""
 
+# Invoke-PDWinGetProcess (run WinGet with a time limit and no prompts) lives in its own file, shared with
+# Install-WinGet.ps1 and the app detection template. Detection needs it, so stop here without it.
+$InvokePDWinGetProcessScript = Join-Path $PSScriptRoot 'Invoke-PDWinGetProcess.ps1'
+try {
+    . $InvokePDWinGetProcessScript
+} catch {
+    Write-Log "SCRIPT: $ThisFileName | END | Could not load $InvokePDWinGetProcessScript. Error: $_" "ERROR"
+    Exit 1
+}
+
 ## Checks
 
 Write-Log "Checking script params"
@@ -457,6 +493,26 @@ if ($AppName -eq $null -or $AppID -eq $null){
 } else {
 
     Write-Log "Params present. Proceeding with script."
+}
+
+if ($AppID -notmatch $WinGetAppIdPattern) {
+    Write-Log "SCRIPT: $ThisFileName | END | AppID '$AppID' is not a valid WinGet package ID (allowed: letters, digits and . _ + -, starting with a letter or digit). Cannot run script." "ERROR"
+    Exit 1
+}
+
+# One source, chosen by ID shape (same rule as the app detection template, so install and detection agree):
+# winget community IDs always contain a "." (Publisher.Package); Microsoft Store product IDs never do.
+if ($AppID -like '*.*') {
+    $WinGetSource = 'winget'
+    Write-Log "WinGet source: winget (AppID $AppID contains a '.', so it is a WinGet community package ID)"
+} else {
+    $WinGetSource = 'msstore'
+    Write-Log "WinGet source: msstore (AppID $AppID has no '.', so it is a Microsoft Store product ID)"
+}
+
+if ($WinGetSource -eq 'msstore' -and $null -ne $Version) {
+    Write-Log "SCRIPT: $ThisFileName | END | Version $Version was requested for Microsoft Store product ID $AppID. Microsoft Store packages cannot be pinned to a version (WinGet shows their version as 'Unknown'). Remove the Version to install the current Store release." "ERROR"
+    Exit 1
 }
 
 
@@ -546,11 +602,11 @@ if($detectPreviousInstallation -eq $true){
         $cmd = "$winget"
         if ($null -eq $Version){
             
-            $args = "install --id $AppID -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget --verbose-logs"
+            $args = "install --id $AppID -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source $WinGetSource --verbose-logs"
 
         } else {
             
-            $args = "install --id $AppID --version $Version -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget --verbose-logs"
+            $args = "install --id $AppID --version $Version -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source $WinGetSource --verbose-logs"
 
         }
 
