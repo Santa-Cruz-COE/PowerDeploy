@@ -386,6 +386,7 @@ The same deployment serves two execution paths from one definition:
   - `OrganizationRegistryEntries--InTune-Setup` — generates the Intune Remediation and the Intune Platform Script that write the org configuration to the registry, then sets them up in Intune with guided manual steps or automatically via the API; also lists and deletes existing ones (see [Publishing to Intune automatically](#publishing-to-intune-automatically-optional)).
   - `OrganizationRegistryEntries--Local-Setup` — asks the same questions as `OrganizationRegistryEntries--InTune-Setup` (no deployment mode), then writes the org configuration straight to this PC's `HKLM\SOFTWARE\PowerDeploy`, locks the key down, and reads the values back. For setting up a machine by hand when no registry remediation targets it.
   - `Printer--Convert-Vendor-DriverPack` — turns a manufacturer's driver pack into a PowerDeploy driver zip (see [Migrating from a print server](#migrating-from-a-print-server)).
+  - `Printer--Export-From-PrintServer` — exports a print server's IP printers and drivers to a `PrinterData.json` file plus driver zips (see [Migrating from a print server](#migrating-from-a-print-server)).
   - `Printer--InTune-BulkCreate` / `Printer--InTune-BulkDelete` — create many printers in Intune from `PrinterData.json`, or delete many printer apps, through one CSV (see [Bulk tools](#bulk-tools-optional)).
   - `Printer--InTune-Setup` — packages a printer from `PrinterData.json` for Intune, then walks you through creating it or creates it automatically.
   - `Printer--Install-Local` / `Printer--Uninstall-Local` — installs or removes a printer on this machine.
@@ -401,12 +402,18 @@ The same deployment serves two execution paths from one definition:
 
 ### Migrating from a print server
 
-> **Untested:** `Export-PrinterServer-CSV.ps1`, `Convert-PrinterCSV-ToJSON.ps1` and `Export-PrinterServer-Drivers.ps1` have not been validated end to end yet (export → convert → install). Review every output by hand. The printer installer refuses duplicate `PrinterName` entries, so check converted output for them.
+**From Setup:** choose `Printer--Export-From-PrintServer` and enter the print server name (blank if Setup is running on the print server). It exports the queues to a CSV, pauses so you can delete or fix rows, then writes `<SERVER>.PrinterData.json` with each `DriverZip` already filled in, and the zips under `printers\Drivers\<Vendor>\`, all in `TEMP\PrintServer_Export\<SERVER>_<timestamp>\`. Upload that `Drivers` folder into the `printers` container, then merge the JSON.
+
+Reading another server needs an account with **administrator rights on it**: driver files are copied through its `C$` share. Without them you still get the printer list and JSON, with `PASTE_` placeholders and no zips.
+
+> **Review before use:** installing a printer from an exported zip has not been verified yet. Test one printer per driver before wider deployment.
+
+The same steps are also available as separate scripts.
 
 These four tools turn an existing Windows print server into `PrinterData.json` entries and driver zips. None of them changes your live `PrinterData.json` or uploads anything — you review the output and merge it by hand. Output goes under `TEMP\` in the PowerDeploy working directory; if the scripts aren't running from inside a PowerDeploy install (no `..\..\TEMP` folder), they write to a `TEMP\` folder inside the script's own folder (`Other_Tools\TEMP\`) instead.
 
-1. **Export the print queues** — run [`Export-PrinterServer-CSV.ps1`](Other_Tools/Export-PrinterServer-CSV.ps1) (or `Export-PrinterServer-CSV_RUNNER.bat`) **on the print server, as administrator**. It exports every printer queue on the server to `TEMP\PrintServer_Exports\<SERVER>.Export.<timestamp>.csv`, with these columns:
-   - `PrinterName`, `PrinterIP`, `PortName` (pre-filled as the zero-padded IP, e.g. `010.009.028.106`), a **suggested** `PresetDriver` code, `DriverName`, and `INFFile` (bare file name).
+1. **Export the print queues** — run [`Export-PrinterServer-CSV.ps1`](Other_Tools/Export-PrinterServer-CSV.ps1) (or `Export-PrinterServer-CSV_RUNNER.bat`) with administrator rights on the print server, or pass `-ComputerName <server>`. It exports the IP printer queues to `TEMP\PrintServer_Exports\<SERVER>.Export.<timestamp>.csv` and lists what it skipped (shared-printer connections, queues with no IP address, Windows built-in drivers; `-IncludeAll` keeps them). Columns:
+   - `PrinterName`, `PrinterIP` (leading zeros removed), `PortName` (the zero-padded IP, e.g. `010.009.028.106`), a **suggested** `PresetDriver` code, `DriverName`, and `INFFile` (bare file name).
    - `Location` and `Comment` copied from the queue; `Model`, `Asset`, and `Department` left blank for you to fill in.
    - Columns ending in `_EXCLUDED` (raw port name, padded IP, full INF path) are for reference only and are never written to the JSON.
 2. **Review the CSV** — check names and ports, remove queues you don't want to migrate, and rename `PresetDriver` codes to your own convention. Printers that share a driver should share the same `PresetDriver` value.
@@ -415,7 +422,7 @@ These four tools turn an existing Windows print server into `PrinterData.json` e
    - If one `PresetDriver` code covers two different INF files (different driver versions), the tool splits it into separate codes and tells you.
    - Each driver's `DriverZip` is a placeholder for you to fill in: `printers/Drivers/<Vendor>/PASTE_ZIP_FILENAME_HERE.zip` (or `.../PASTE_ZIP_FOR_<inf>_HERE.zip` for a split entry).
 4. **Get the driver zips**, from either source:
-   - **From the print server** — run [`Export-PrinterServer-Drivers.ps1`](Other_Tools/Export-PrinterServer-Drivers.ps1) on the print server. It zips each in-use driver's folder from the Windows Driver Store into `TEMP\PrintServer_Drivers\` and writes matching `drivers[]` entries to `<SERVER>.drivers.json`. Options: `-Analyze` (list only, build nothing), `-DriverName` (one driver), `-AllInstalled` (every installed driver, not just ones in use), `-IncludeMicrosoft` (include Windows built-in drivers), `-BlobPathPrefix` (default `printers/Drivers`), and `-OutputDirectory`. Admin rights are only needed for a driver that isn't in the Driver Store.
+   - **From the print server** — run [`Export-PrinterServer-Drivers.ps1`](Other_Tools/Export-PrinterServer-Drivers.ps1) on the print server, or pass `-ComputerName <server>`. It zips each in-use x64 driver's folder from the Windows Driver Store into `TEMP\PrintServer_Drivers\printers\Drivers\<Vendor>\` and writes matching `drivers[]` entries to `<SERVER>.drivers.json`. Options: `-Analyze` (list only, build nothing), `-DriverName` (one or more drivers), `-AllInstalled` (every installed driver, not just ones in use), `-IncludeMicrosoft` (include Windows built-in drivers), `-BlobPathPrefix` (default `printers/Drivers`), and `-OutputDirectory`. Reading a remote server needs administrator rights on it; locally, admin rights are only needed for a driver that isn't in the Driver Store.
    - **From a manufacturer's driver pack** — on an admin workstation, run [`Convert-VendorPack-ToDriverZip.ps1`](Other_Tools/Convert-VendorPack-ToDriverZip.ps1) `-PackPath <pack>`, or use Setup's `Printer--Convert-Vendor-DriverPack`. It accepts a vendor `.zip`, a self-extracting `.exe` (needs 7-Zip installed), or an already-extracted folder. It reads the INFs to find the real printer driver; if more than one INF still matches, it asks you to choose. Options: `-DriverName`, `-PresetDriver`, `-Analyze`, `-BlobPathPrefix`, and `-OutputDirectory`. Output: `TEMP\DriverPacks\<pack>-<arch>.zip` plus `<pack>.driver-entry.json`.
 5. **Upload the zips** to your printers container in Azure Blob.
 6. **Fill in the placeholders** — set each `DriverZip` to the zip's blob path, and check that every printer's `PresetDriver` matches a `drivers[]` entry.
@@ -503,7 +510,7 @@ Scripts write structured logs under the working directory, e.g. `C:\ProgramData\
 | `Other_Logs` | `Convert-VendorPack-ToDriverZip.ps1`, `Generate_Custom-Script_FromTemplate.ps1`, `Upload-InTuneWin32App.ps1` when run directly with `-File` (inside the wizards the uploader writes no log of its own; `Setup_Logs` records the review, the outcome, the new app's ID, and any failure or cleanup message) |
 | `Repair_Logs` | `General_Windows-Fixer.ps1` |
 
-The print-server migration tools `Export-PrinterServer-CSV.ps1`, `Convert-PrinterCSV-ToJSON.ps1`, and `Export-PrinterServer-Drivers.ps1` write to the console only — they don't create log files.
+The print-server migration tools (`Export-PrintServer.ps1`, `Export-PrinterServer-CSV.ps1`, `Convert-PrinterCSV-ToJSON.ps1`, and `Export-PrinterServer-Drivers.ps1`) write to the console only — they don't create log files.
 
 Each entry is timestamped and tagged with a severity level (`INFO`, `WARNING`, `ERROR`, `SUCCESS`) and color-coded in the console. Because everything lands in a predictable, per-area location, troubleshooting a failed deployment is reading one log rather than correlating across the Intune Management Extension logs.
 

@@ -1,10 +1,5 @@
 <#
-!!! UNTESTED - NOT VALIDATED END TO END (2026-10-14) !!!
-This print-server migration tool has not been tested end to end (export -> convert -> install).
-Review every output by hand before it goes anywhere near the live printer JSON or blob storage.
-Note: the printer installer now REFUSES duplicate PrinterName entries, so check the output for them.
-Tracking: GitHub issue 'Test print-server migration tools end to end'.
-
+NOTE: Review the output before merging it into PrinterData.json.
 
 INSTRUCTIONS:
 Companion to Export-PrinterServer-CSV.ps1.
@@ -34,14 +29,10 @@ USAGE:
 
 param(
     [string]$CsvPath,
-    [string]$OutputPath
+    [string]$OutputPath,
+    # Set by Export-PrintServer.ps1, which fills DriverZip in itself.
+    [switch]$NoNextSteps
 )
-
-Write-Host ''
-Write-Host '!!! UNTESTED TOOL: this print-server migration script has not been validated end to end.' -ForegroundColor Yellow
-Write-Host '    Review every output by hand before using it. Duplicate PrinterName entries will be rejected by the installer.' -ForegroundColor Yellow
-Write-Host ''
-
 
 $RepoRoot = (Split-Path $PSScriptRoot -Parent)
 $WorkingDirectory = (Split-Path $RepoRoot -Parent)
@@ -366,14 +357,16 @@ Try {
     }
 
     $needFill = $drivers | Where-Object { $_.DriverZip -like "*PASTE_ZIP_FILENAME_HERE*" }
-    if ($needFill.Count -gt 0) {
+    if ($needFill.Count -gt 0 -and -not $NoNextSteps) {
         Write-Host ""
         Write-Host "NEXT STEP: set the DriverZip path for each of these drivers in the JSON:" -ForegroundColor Yellow
         $needFill | ForEach-Object { Write-Host ("  - {0}" -f $_.PresetDriver) }
     }
 
-    Write-Host ""
-    Write-Host "Review the output, then merge the printers[] and drivers[] entries into your private printer JSON."
+    if (-not $NoNextSteps) {
+        Write-Host ""
+        Write-Host "Review the output, then merge the printers[] and drivers[] entries into your private printer JSON."
+    }
 
 } Catch {
     Write-Warning "Conversion failed: $_"

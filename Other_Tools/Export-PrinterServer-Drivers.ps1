@@ -1,14 +1,11 @@
 <#
-!!! UNTESTED - NOT VALIDATED END TO END (2026-10-14) !!!
-This print-server migration tool has not been tested end to end (export -> convert -> install).
-Review every output by hand before it goes anywhere near the live printer JSON or blob storage.
-Note: the printer installer now REFUSES duplicate PrinterName entries, so check the output for them.
-Tracking: GitHub issue 'Test print-server migration tools end to end'.
-
+NOTE: Review the output before merging it into PrinterData.json. Installing a printer from
+an exported zip has not been verified yet.
 
 INSTRUCTIONS:
-Run this ON the print server (same as Export-PrinterServer-CSV.ps1).
-Administrator rights are NOT required for the normal path.
+Run this on the print server, or point it at one with -ComputerName (which needs
+administrator rights on that server: files are read through its C$ share).
+Setup.ps1 runs this through Printer--Export-From-PrintServer (see Export-PrintServer.ps1).
 
 WHAT IT DOES AND WHY
 
@@ -42,8 +39,11 @@ USAGE
 #>
 
 param(
-    # Export only this driver. Default: every driver actually used by a printer.
-    [string]$DriverName,
+    # Export only these drivers. Default: every driver actually used by a printer.
+    [string[]]$DriverName,
+
+    # Print server to read. Blank = this computer.
+    [string]$ComputerName,
 
     # Include Microsoft in-box drivers (Print to PDF, XPS, IPP class...).
     # Off by default - they ship with Windows and do not need deploying.
@@ -57,14 +57,11 @@ param(
     [string]$OutputDirectory,
 
     # Report only; build nothing.
-    [switch]$Analyze
+    [switch]$Analyze,
+
+    # Set by Export-PrintServer.ps1, which prints its own next steps.
+    [switch]$NoNextSteps
 )
-
-Write-Host ''
-Write-Host '!!! UNTESTED TOOL: this print-server migration script has not been validated end to end.' -ForegroundColor Yellow
-Write-Host '    Review every output by hand before using it. Duplicate PrinterName entries will be rejected by the installer.' -ForegroundColor Yellow
-Write-Host ''
-
 
 # Resolve our own folder even when run via paste/selection, where $PSScriptRoot is empty.
 $ScriptDir = $PSScriptRoot
@@ -75,7 +72,10 @@ $RepoRoot = Split-Path $ScriptDir -Parent
 $WorkingDirectory = Split-Path $RepoRoot -Parent
 if (!(Test-Path "$WorkingDirectory\TEMP")) { $WorkingDirectory = $ScriptDir }
 
-$PrintServerName = $env:COMPUTERNAME
+# Blank, ".", "localhost" or this computer's own name all mean "local".
+$Remote = @{}
+if ($ComputerName -and $ComputerName -notin @('.', 'localhost', $env:COMPUTERNAME)) { $Remote.ComputerName = $ComputerName }
+$PrintServerName = if ($Remote.Count) { $ComputerName } else { $env:COMPUTERNAME }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = "$WorkingDirectory\TEMP\PrintServer_Drivers"
 }
@@ -161,11 +161,11 @@ Try {
 
     # --- 1. Decide which drivers we care about ----------------------------
     if ($AllInstalled) {
-        $TargetNames = @(Get-PrinterDriver -ErrorAction Stop | Select-Object -ExpandProperty Name -Unique)
+        $TargetNames = @(Get-PrinterDriver @Remote -ErrorAction Stop | Select-Object -ExpandProperty Name -Unique)
         Write-Host "Scope: ALL installed printer drivers"
     } else {
         # Only drivers actually bound to a printer - mirrors the CSV export's intent.
-        $TargetNames = @(Get-Printer -ErrorAction Stop | Select-Object -ExpandProperty DriverName -Unique)
+        $TargetNames = @(Get-Printer @Remote -ErrorAction Stop | Select-Object -ExpandProperty DriverName -Unique)
         Write-Host "Scope: drivers in use by printers on this server"
     }
 
@@ -175,9 +175,9 @@ Try {
         })
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($DriverName)) {
-        $TargetNames = @($TargetNames | Where-Object { $_ -eq $DriverName })
-        if ($TargetNames.Count -eq 0) { Write-Warning "No driver named '$DriverName' is present. Run with -Analyze to list them."; return }
+    if ($DriverName) {
+        $TargetNames = @($TargetNames | Where-Object { $DriverName -contains $_ })
+        if ($TargetNames.Count -eq 0) { Write-Warning "No driver named '$($DriverName -join ''', ''')' is present. Run with -Analyze to list them."; return }
     }
 
     if ($TargetNames.Count -eq 0) { Write-Warning "Nothing to export."; return }
@@ -185,18 +185,23 @@ Try {
     # --- 2. Resolve each driver to its Driver Store package ---------------
     $Resolved = foreach ($name in ($TargetNames | Sort-Object)) {
 
-        $drv = Get-PrinterDriver -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        # A server can hold x86, x64 and ARM64 drivers under one name; only x64 is deployed.
+        $drv = Get-PrinterDriver @Remote -Name $name -ErrorAction SilentlyContinue |
+            Where-Object { $_.PrinterEnvironment -eq 'Windows x64' } | Select-Object -First 1
         if (-not $drv) {
-            Write-Warning "Could not read driver details for '$name' - skipping."
+            Write-Warning "No 64-bit driver details for '$name' - skipping."
             continue
         }
 
         $inStore = ($drv.InfPath -like '*\DriverStore\FileRepository\*')
         $pkgDir  = if ($drv.InfPath) { Split-Path $drv.InfPath -Parent } else { $null }
+        # InfPath is a path on the print server; reach it through the admin share.
+        if ($pkgDir -and $Remote.Count) { $pkgDir = "\\$PrintServerName\" + ($pkgDir -replace '^([A-Za-z]):\\', '$1$$\') }
         $files   = 0
         $sizeMB  = 0
 
-        if ($inStore -and $pkgDir -and (Test-Path $pkgDir)) {
+        $readable = [bool]($pkgDir -and (Test-Path -LiteralPath $pkgDir -ErrorAction SilentlyContinue))
+        if ($inStore -and $readable) {
             $fi = @(Get-ChildItem -LiteralPath $pkgDir -Recurse -File -ErrorAction SilentlyContinue)
             $files  = $fi.Count
             $sizeMB = [math]::Round((($fi | Measure-Object Length -Sum).Sum) / 1MB, 2)
@@ -208,6 +213,7 @@ Try {
             InfPath      = $drv.InfPath
             PackageDir   = $pkgDir
             InDriverStore= $inStore
+            Readable     = $readable
             FileCount    = $files
             SizeMB       = $sizeMB
         }
@@ -222,7 +228,9 @@ Try {
         Write-Host ""
         Write-Host ("  {0}" -f $r.DriverName) -ForegroundColor Yellow
         Write-Host ("      INF        : {0}" -f $r.INFFile)
-        if ($r.InDriverStore) {
+        if ($r.InDriverStore -and -not $r.Readable) {
+            Write-Host ("      NOT READABLE: {0}" -f $r.PackageDir) -ForegroundColor Magenta
+        } elseif ($r.InDriverStore) {
             Write-Host ("      Package    : {0}" -f $r.PackageDir)
             Write-Host ("      Contents   : {0} files, {1} MB" -f $r.FileCount, $r.SizeMB)
         } else {
@@ -246,16 +254,31 @@ Try {
     foreach ($r in $Resolved) {
 
         $SafeName = ($r.DriverName -replace '[^A-Za-z0-9]+','_').Trim('_')
+        $Vendor   = Get-VendorFolder -DriverName $r.DriverName
         $ZipName  = "$SafeName-x64.zip"
-        $ZipPath  = Join-Path $OutputDirectory $ZipName
+        # Two driver names can reduce to the same file name; keep both zips.
+        $n = 1
+        while ($Entries | Where-Object { $_.DriverZip -like "*/$Vendor/$ZipName" }) { $n++; $ZipName = "$SafeName-$n-x64.zip" }
+        $BlobPath = "$($BlobPathPrefix.TrimEnd('/'))/$Vendor/$ZipName"
+        # Local folders mirror the blob path, so the whole tree can be uploaded as is.
+        $ZipPath  = Join-Path $OutputDirectory ($BlobPath -replace '/', '\')
         $SourceDir = $null
 
-        if ($r.InDriverStore -and (Test-Path $r.PackageDir)) {
+        if ($r.InDriverStore -and $r.Readable) {
 
             # Normal path: Windows already flattened and resolved this for us.
             $SourceDir = $r.PackageDir
 
         } else {
+
+            if ($Remote.Count) {
+                Write-Warning "'$($r.DriverName)': driver files not readable at '$($r.PackageDir)'. Check admin rights on $PrintServerName, or run this on the print server. Skipping."
+                continue
+            }
+            if (-not $r.InfPath) {
+                Write-Warning "'$($r.DriverName)' has no INF path recorded. Skipping - get its driver pack from the manufacturer."
+                continue
+            }
 
             # Fallback: ask Windows to export it. Requires elevation.
             if (-not $IsAdmin) {
@@ -274,8 +297,13 @@ Try {
         }
 
         Write-Host "Packaging '$($r.DriverName)' from: $SourceDir"
-        if (Test-Path $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-        Compress-Archive -Path (Join-Path $SourceDir '*') -DestinationPath $ZipPath -Force -ErrorAction Stop
+        try {
+            New-Item -ItemType Directory -Path (Split-Path $ZipPath -Parent) -Force -ErrorAction Stop | Out-Null
+            Compress-Archive -Path (Join-Path $SourceDir '*') -DestinationPath $ZipPath -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not package '$($r.DriverName)': $_"
+            continue
+        }
 
         $ZipMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
         Write-Host ("   -> {0} ({1} MB)" -f $ZipName, $ZipMB) -ForegroundColor Green
@@ -307,7 +335,7 @@ Try {
             PresetDriver = Get-PresetDriverCode -Name $r.DriverName
             DriverName   = $r.DriverName
             INFFile      = $r.INFFile
-            DriverZip    = "$($BlobPathPrefix.TrimEnd('/'))/$(Get-VendorFolder -DriverName $r.DriverName)/$ZipName"
+            DriverZip    = $BlobPath
             KnownModels  = "FILL_IN_MODELS_THIS_COVERS"
         })
     }
@@ -324,6 +352,8 @@ Try {
     Write-Host ("  Drivers packaged : {0}" -f $Entries.Count)
     Write-Host ("  Output folder    : {0}" -f $OutputDirectory)
     Write-Host ("  JSON entries     : {0}" -f $JsonPath)
+    if ($NoNextSteps) { return }
+
     Write-Host ""
     Write-Host "NEXT STEPS:" -ForegroundColor Yellow
     Write-Host "  1. Upload each zip to the exact path in its DriverZip field."

@@ -92,6 +92,8 @@ $GitRunnerTemplate_ScriptPath = "$RepoRoot\Templates\Git-Runner_TEMPLATE.ps1"
 $AdobeUninstallCleanup_ScriptPath = "$RepoRoot\Uninstallers\Adobe_Uninstaller_Suite\Uninstall-AllAdobeProducts-FullClean.ps1"
 # Path to Convert-VendorPack-ToDriverZip.ps1
 $ConvertVendorPackToDriverZip_ScriptPath = "$RepoRoot\Other_Tools\Convert-VendorPack-ToDriverZip.ps1"
+# Path to the one-pass print server export (printer JSON + driver zips)
+$ExportPrintServer_ScriptPath = "$RepoRoot\Other_Tools\Export-PrintServer.ps1"
 # Path to the Intune Graph helper library (dot-sourced below: functions only, no side effects)
 $InTuneGraphHelperScriptPath = "$RepoRoot\Other_Tools\InTune-GraphAPI_Helpers.ps1"
 # Path to the Intune uploader (dot-sourced below: its script body is skipped when dot-sourced)
@@ -699,6 +701,27 @@ Function Set-URL {
     Return $RepoUrl
 
     
+}
+
+Function Printer--Export-From-PrintServer {
+
+    Clear
+
+    Write-Log "==========================================================================================="
+    Write-Log "SCRIPT: $LocalFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | START"
+    Write-Log "==========================================================================================="
+
+    Write-Log ""
+    Write-Log "Exports printers and their drivers from a Windows print server into a PrinterData.json file and driver zips."
+    Write-Log "Nothing is changed on the print server and nothing is uploaded."
+    Write-Log "Reading another server needs an account with administrator rights on it."
+    Write-Log ""
+
+    $ServerName = ([string](Read-Host "Print server name (leave blank if this computer is the print server)")).Trim().TrimStart('\')
+
+    Write-Host ""
+    & $ExportPrintServer_ScriptPath -ComputerName $ServerName
+
 }
 
 Function Printer--Convert-Vendor-DriverPack {

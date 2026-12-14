@@ -1,90 +1,62 @@
-﻿<#
-!!! UNTESTED - NOT VALIDATED END TO END (2026-10-14) !!!
-This print-server migration tool has not been tested end to end (export -> convert -> install).
-Review every output by hand before it goes anywhere near the live printer JSON or blob storage.
-Note: the printer installer now REFUSES duplicate PrinterName entries, so check the output for them.
-Tracking: GitHub issue 'Test print-server migration tools end to end'.
+<#
+NOTE: Review the output before merging it into PrinterData.json. Installing a printer from
+exported output has not been verified yet.
 
+Exports the IP printer queues of a print server to a CSV for review.
+Setup.ps1 runs this through Printer--Export-From-PrintServer (see Export-PrintServer.ps1).
 
-INSTRUCTIONS:
-To run the script, you'll need to:
-- run with administrator privileges 
-- run directly on the print server.
+  .\Export-PrinterServer-CSV.ps1                          # this computer is the print server
+  .\Export-PrinterServer-CSV.ps1 -ComputerName PRINTSRV   # read a remote print server
 
-This script will:
-Get all TCP/IP printers from the print server
-Collect detailed information about each printer's port and driver
-Export the data to both a CSV file and display it in the console
+Run with an account that has administrator rights on the print server.
 
+Skipped by default (listed on screen): shared-printer connections, queues with no IP address
+(PDF, Fax, USB, WSD...), and queues using Microsoft in-box drivers. -IncludeAll keeps them.
 #>
 
-Write-Host ''
-Write-Host '!!! UNTESTED TOOL: this print-server migration script has not been validated end to end.' -ForegroundColor Yellow
-Write-Host '    Review every output by hand before using it. Duplicate PrinterName entries will be rejected by the installer.' -ForegroundColor Yellow
-Write-Host ''
+param(
+    [string]$ComputerName,
+    [string]$OutputPath,
+    [switch]$IncludeAll
+)
 
-
-$ThisFileName = $MyInvocation.MyCommand.Name
 $RepoRoot = (Split-Path $PSScriptRoot -Parent)
 $WorkingDirectory = (Split-Path $RepoRoot -Parent)
+if (!(Test-Path "$WorkingDirectory\TEMP")) { $WorkingDirectory = $PSScriptRoot }
 
-if (!(Test-Path "$WorkingDirectory\TEMP")) {
-
-    $WorkingDirectory = $PSScriptRoot
-    
-}
-
-$PrintServerName = $ENV:computername
-# $alreadyThere = $False
+# Blank, ".", "localhost" or this computer's own name all mean "local".
+$Remote = @{}
+if ($ComputerName -and $ComputerName -notin @('.', 'localhost', $env:COMPUTERNAME)) { $Remote.ComputerName = $ComputerName }
+$PrintServerName = if ($Remote.Count) { $ComputerName } else { $env:COMPUTERNAME }
 
 
 # --- Helpers --------------------------------------------------------------
 
-# Suggest a PresetDriver "code" (the foreign key that links a printer to the
-# drivers[] section of the JSON) from a raw driver name. This is only a
-# STARTING POINT - review/rename the PresetDriver column in the CSV to match
-# your own naming convention before converting to JSON.
+# Suggest a PresetDriver "code" (links a printer to the drivers[] section of the JSON).
+# Only a starting point - rename in the CSV to match your own convention.
 function Get-PresetDriverCode {
     param([string]$DriverName)
 
     if ([string]::IsNullOrWhiteSpace($DriverName)) { return "" }
 
-    # Common vendor prefixes -> your short codes. Extend as needed.
     $vendorMap = @{
-        'HP'              = 'HP'
-        'Hewlett'         = 'HP'
-        'KONICA MINOLTA'  = 'KM'
-        'Konica'          = 'KM'
-        'Canon'           = 'CANON'
-        'Xerox'           = 'XEROX'
-        'Ricoh'           = 'RICOH'
-        'Brother'         = 'BROTHER'
-        'Lexmark'         = 'LEXMARK'
-        'Epson'           = 'EPSON'
-        'Kyocera'         = 'KYOCERA'
-        'Sharp'           = 'SHARP'
-        'Toshiba'         = 'TOSHIBA'
+        'HP'='HP'; 'Hewlett'='HP'; 'KONICA MINOLTA'='KM'; 'Konica'='KM'; 'Canon'='CANON'
+        'Xerox'='XEROX'; 'Ricoh'='RICOH'; 'Brother'='BROTHER'; 'Lexmark'='LEXMARK'
+        'Epson'='EPSON'; 'Kyocera'='KYOCERA'; 'Sharp'='SHARP'; 'Toshiba'='TOSHIBA'
     }
-
     $prefix = $null
     foreach ($key in $vendorMap.Keys) {
         if ($DriverName -match [regex]::Escape($key)) { $prefix = $vendorMap[$key]; break }
     }
 
-    # Build a slug from the whole driver name: keep alphanumerics, collapse the
-    # rest into single underscores.
     $slug = ($DriverName -replace '[^A-Za-z0-9]+', '_').Trim('_').ToUpper()
-
-    if ($prefix) {
-        # Avoid doubling the prefix if the slug already starts with it.
-        if ($slug -notmatch "^$prefix`_") { $slug = "$prefix`_$slug" }
-    }
+    if ($prefix -and $slug -notmatch "^$prefix`_") { $slug = "$prefix`_$slug" }
 
     return "$slug`_WIN_X64"
 }
 
-# Zero-pad an IPv4 address to match the "010.009.028.106" PortName style used
-# in the JSON template. Returns "" if the input isn't a clean IPv4 address.
+# Zero-pad an IPv4 address to match the "010.009.028.106" PortName style used in the
+# JSON template. Anything that is not a clean IPv4 address is returned unchanged.
 function Get-PaddedIP {
     param([string]$IP)
 
@@ -99,142 +71,92 @@ function Get-PaddedIP {
 }
 
 
-# Start 
-
-#$PrintServerName = Read-host "Enter the print server you wish to connect to"
-
-#$cred = Get-Credential -message "Enter the creds for connecting to PrinterServer: $PrintServerName"
+# --- Main -----------------------------------------------------------------
 
 Try {
 
+    Write-Host "Reading printers from: $PrintServerName"
 
-    # $trustedHosts = Get-Item WSMan:\localhost\Client\TrustedHosts | Select-Object -ExpandProperty Value
+    $printers = @(Get-Printer @Remote -ErrorAction Stop)
 
-    # if ($trustedHosts -match $PrintServerName) { 
+    # Read ports and drivers once (one round trip each against a remote server).
+    $portByName = @{}
+    Get-PrinterPort @Remote -ErrorAction Stop | ForEach-Object { $portByName[$_.Name] = $_ }
 
+    $driverByName = @{}
+    Get-PrinterDriver @Remote -ErrorAction Stop |
+        Where-Object { $_.PrinterEnvironment -eq 'Windows x64' } |
+        ForEach-Object { $driverByName[$_.Name] = $_ }
 
-    #     Write-Host "Looks like the PrintServer is already on your list of trusted hosts, going to skip adding to list"
-
-    #     $alreadyThere = $True
-
-    # } else {
-
-    #     write-Host "PrintServer not found on TrustedHosts list, attempting to add."
-
-    #     winrm set winrm/config/client @{TrustedHosts="$PrintServerName"}
-    #     #Set-Item -Path WSMan:\localhost\Client\TrustedHosts -Value "$PrintServerName" -Concatenate -Force
-
-    # }
-
-
-    # $cim  = New-CimSession -ComputerName $PrintServerName -Credential $cred
-
-    $printers = Get-Printer #-CimSession $cim
-
-    $ExportPath = "$WorkingDirectory\TEMP\PrintServer_Exports\$PrintServerName.Export.$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
-    if(!(Test-Path $ExportPath)){new-item -ItemType File -Path $ExportPath -Force}
-
-    # Get all printers from print server
-    #$printers = Get-Printer -ComputerName "Davinci" #| Where-Object { $_.Type -eq "TCPIPPrinter" }
-
-    # Create empty array to store results
     $results = @()
+    $skipped = @()
 
-    foreach ($printer in $printers) {
-        # Get printer port information
-        $port = Get-PrinterPort -Name $printer.PortName
-    
-        # Get printer driver information
-        $driver = Get-PrinterDriver -Name $printer.DriverName
-    
-        # Create custom object with required properties.
-        #
-        # Column notes for the reviewer (before running the converter):
-        #   PortName        - ACTIVE column the converter reads. Pre-filled with
-        #                     the zero-padded IP style to match the JSON template.
-        #                     Edit this if you prefer the server's raw port name.
-        #   PortName_Raw    - reference only: the port name as the print server
-        #                     reports it. Copy into PortName if you want it.
-        #   PortName_Padded - reference only: the zero-padded IP form.
-        #   PresetDriver    - SUGGESTED code linking this printer to a driver.
-        #                     Rename to match your convention; printers sharing a
-        #                     driver should share the same PresetDriver value.
-        # COLUMN CONVENTION
-        #   *_EXCLUDED        - reference only, never written to the JSON.
-        #   everything else   - carried into each printer object in the JSON,
-        #                       UNLESS the column is empty in every row, in which
-        #                       case it is dropped. So add your own columns
-        #                       freely; empty ones cost nothing.
-        $paddedIP = Get-PaddedIP -IP $port.PrinterHostAddress
-        $printerInfo = [PSCustomObject]@{
+    foreach ($printer in ($printers | Sort-Object Name)) {
+
+        $port = $portByName[$printer.PortName]
+        $ip = if ($port) { [string]$port.PrinterHostAddress } else { "" }
+        # Some ports store "010.009.028.106". PrinterIP must be plain: Windows can read leading zeros as octal.
+        if ($ip -match '^\s*(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s*$') { $ip = ($Matches[1..4] | ForEach-Object { [int]$_ }) -join '.' }
+
+        if (-not $IncludeAll) {
+            $reason = $null
+            if ([string]$printer.Type -eq 'Connection') { $reason = "connection to a shared printer" }
+            elseif ([string]::IsNullOrWhiteSpace($ip)) { $reason = "no IP address on port '$($printer.PortName)'" }
+            elseif ($printer.DriverName -match '^Microsoft|Universal Print Class|^Remote Desktop') { $reason = "in-box driver '$($printer.DriverName)'" }
+            if ($reason) { $skipped += "$($printer.Name) - $reason"; continue }
+        }
+
+        $driver = $driverByName[$printer.DriverName]
+        if (-not $driver) { Write-Warning "'$($printer.Name)': no 64-bit driver named '$($printer.DriverName)' on $PrintServerName." }
+
+        # COLUMN CONVENTION (used by Convert-PrinterCSV-ToJSON.ps1)
+        #   *_EXCLUDED      - reference only, never written to the JSON.
+        #   everything else - carried into each printer object, unless empty in every row.
+        $paddedIP = Get-PaddedIP -IP $ip
+        $results += [PSCustomObject]@{
             PrinterName              = $printer.Name
-            PrinterIP                = $port.PrinterHostAddress
+            PrinterIP                = $ip
             PortName                 = if ($paddedIP) { $paddedIP } else { $printer.PortName }
             PortName_Raw_EXCLUDED    = $printer.PortName
             PortName_Padded_EXCLUDED = $paddedIP
             PresetDriver             = Get-PresetDriverCode -DriverName $printer.DriverName
             DriverName               = $printer.DriverName
-            # INFFile must be the BARE FILENAME, not a path. The installer builds
-            # "$EXTRACTED_LocalDriverZipPath\$INFFile" to find the INF inside the
-            # extracted DriverZip, so a full path here (Get-PrinterDriver returns
-            # InfPath as e.g. C:\Windows\System32\DriverStore\FileRepository\
-            # kobxxk__01.inf_amd64_<hash>\kobxxk__01.inf) would never resolve, and
-            # it lands in the JSON full of escaped backslashes.
+            # Bare file name: the installer looks for it at the root of the DriverZip.
             INFFile                  = if ($driver.InfPath) { Split-Path $driver.InfPath -Leaf } else { "" }
-            # Reference/debugging: the full Driver Store path is what
-            # Export-PrinterServer-Drivers.ps1 uses to locate the driver package.
             INFPath_Full_EXCLUDED    = $driver.InfPath
 
-            # --- Fields for you to fill in (all optional) ---------------------
-            # Any of these left empty across EVERY row is dropped from the JSON,
-            # so delete or ignore the ones you do not want.
-            #
-            # Model: NOT obtainable from the print server. Neither Get-Printer nor
-            # Win32_Printer exposes a model, so this is manual. The only automatic
-            # route is an SNMP query to the device itself
-            # (OID 1.3.6.1.2.1.25.3.2.1.3.1 - the same one HP's own UPD uses).
+            # Optional fields to fill in by hand. Model is not stored on a print server.
             Model                    = ""
-            # Location/Comment ARE real print-server fields, so these arrive
-            # pre-filled if whoever set up the queues populated them.
             Location                 = $printer.Location
             Comment                  = $printer.Comment
             Asset                    = ""
             Department               = ""
         }
-    
-        # Add to results array
-        $results += $printerInfo
     }
 
-    # Export results to CSV file
-    $results | Export-Csv -Path "$ExportPath" -NoTypeInformation
-    write-Host "Exported results to CSV at $ExportPath"
+    if ($skipped.Count) {
+        Write-Host ""
+        Write-Host "Skipped $($skipped.Count) queue(s):" -ForegroundColor Yellow
+        $skipped | ForEach-Object { Write-Host "  $_" }
+    }
 
-    # Display results in console
-    $results | Format-Table -AutoSize
+    if ($results.Count -eq 0) { Write-Warning "No IP printers found on $PrintServerName. Nothing exported."; return }
+
+    if (-not $OutputPath) {
+        $OutputPath = "$WorkingDirectory\TEMP\PrintServer_Exports\$PrintServerName.Export.$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+    }
+    $parent = Split-Path $OutputPath -Parent
+    if ($parent -and !(Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+
+    $results | Export-Csv -Path $OutputPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+
+    $results | Format-Table PrinterName, PrinterIP, DriverName -AutoSize | Out-Host
+    Write-Host "Exported $($results.Count) printer(s) to CSV at $OutputPath"
+
 } Catch {
 
     Write-Warning "Process failed: $_"
 
-} Finally {
-
-    # Clean up
-
-    # if ($alreadyThere -eq $true){
-
-    #     Write-Host "Attempting to remove the PrintServer from the TrustedHosts list"
-    #     $trustedHosts = Get-Item WSMan:\localhost\Client\TrustedHosts | Select-Object -ExpandProperty Value
-    #     $trustedHosts = $trustedHosts -split ',' | Where-Object { $_ -ne "$PrintServerName" }
-    #     Set-Item WSMan:\localhost\Client\TrustedHosts -Value ($trustedHosts -join ',') -Force
-
-    # }
-
-    # Write-Host "Attempting to remove CIM session containing the creds you entered."
-    # Remove-CimSession $cim
-
-
 }
-
-
 
 Write-Host "Finished"
