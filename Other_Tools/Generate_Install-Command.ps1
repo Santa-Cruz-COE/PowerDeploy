@@ -808,6 +808,224 @@ Function OrgRegistryPlatformScript {
 ###
 
 
+##########################################################################
+### ESP keep-awake: self-contained Intune Platform Script (no secrets) ###
+##########################################################################
+# Stamps Templates\EspKeepAwake-PlatformScript_TEMPLATE.ps1: keeps a device awake during Autopilot
+# account setup (Modern Standby drops the network and app installs fail), then restores the
+# original power plan. Nothing secret is stamped: deploy mode, source commit and two numeric limits.
+#
+# Same pattern as OrgRegistryPlatformScript: every stamp marker exactly once, the result must parse
+# and every stamped value must come back exactly, the SAVED file is read back and checked again
+# (deleted on any mismatch), UTF-8 with BOM, smaller than 200 KB.
+#
+# Writes TEMP\Custom_Scripts_Output\PowerDeploy-EspKeepAwake_<commit>_<yyyyMMdd_HHmmss>.ps1 and returns,
+# through the "BuildMe" / $Script:HashPattern pattern, the same keys as OrgRegistryPlatformScript:
+# PlatformScript, PlatformScriptSourceCommit, PlatformScriptGeneratedAt, PlatformScriptDeployMode.
+# Callers must pass only DeployMode (KeepAwakeHours / MaxDays have defaults); any other parameter is
+# refused. NOTE: the refusal comes too late to keep a value out of the log: the dispatcher (MAIN,
+# "Function Parameters Breakdown") logs every FunctionParams value before this function runs. So never
+# pass the org registry values (SAS keys, token) here.
+Function EspKeepAwakePlatformScript {
+
+    Param(
+
+        [string]$DeployMode,
+
+        # Fixed defaults; stamped as $PDKeepAwakeHours / $PDMaxDays.
+        [int]$KeepAwakeHours = 8,
+        [int]$MaxDays = 30,
+
+        # TEST ONLY (Tests\EspKeepAwakePlatformScript.Tests.ps1). Setup.ps1 never passes this.
+        [string]$OutputDirectory
+
+    )
+
+    Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | START" -ForegroundColor Yellow
+    Write-Log ""
+    Write-Log "Generating the Intune Platform Script for the ESP keep-awake..." -ForegroundColor Yellow
+
+    $TemplateRelativePath = 'Templates/EspKeepAwake-PlatformScript_TEMPLATE.ps1'
+    $TemplatePath = "$RepoRoot\Templates\EspKeepAwake-PlatformScript_TEMPLATE.ps1"
+    $HelpersPath  = "$RepoRoot\Other_Tools\OrgRegistry-Intune_Helpers.ps1"
+    $MaxBytes     = 200 * 1024   # Intune platform script limit: the file must be smaller than 200 KB
+
+    function Stop-EspKeepAwakeGeneration {
+        param([string]$Reason)
+        Write-Log "SCRIPT: $ThisFileName | FUNCTION: EspKeepAwakePlatformScript | END | $Reason" "ERROR"
+        Exit 1
+    }
+
+    # This is a simple function, so unknown named parameters land in $args instead of failing. Refuse
+    # them: nothing but the parameters above belongs in this script. This message names them only,
+    # but the dispatcher has already logged their values before this function was called.
+    if (@($args).Count -gt 0) {
+        $Unexpected = @($args | Where-Object { ($_ -is [string]) -and ($_ -like '-*') } | ForEach-Object { $_.TrimStart('-').TrimEnd(':') })
+        Stop-EspKeepAwakeGeneration "Unexpected parameter(s): $($Unexpected -join ', '). Pass only DeployMode (and optionally KeepAwakeHours, MaxDays)."
+    }
+
+    # \z, not $: .NET's $ also matches before a final newline.
+    if ($DeployMode -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]*\z') { Stop-EspKeepAwakeGeneration "DeployMode is missing or has unexpected characters." }
+    if (($KeepAwakeHours -lt 1) -or ($KeepAwakeHours -gt 168)) { Stop-EspKeepAwakeGeneration "KeepAwakeHours must be 1 to 168 (got $KeepAwakeHours)." }
+    if (($MaxDays -lt 1) -or ($MaxDays -gt 365)) { Stop-EspKeepAwakeGeneration "MaxDays must be 1 to 365 (got $MaxDays)." }
+    if (-not (Test-Path -LiteralPath $TemplatePath)) { Stop-EspKeepAwakeGeneration "Template not found: $TemplatePath" }
+    if (-not (Test-Path -LiteralPath $HelpersPath))  { Stop-EspKeepAwakeGeneration "Helpers not found: $HelpersPath" }
+
+    # Functions only; defines Get-PDOrgRegistrySourceCommit in this function's scope.
+    . $HelpersPath
+
+    # Same commit string as the app wizard, keyed to THIS template's uncommitted edits.
+    $SourceCommit = Get-PDOrgRegistrySourceCommit -RepoRoot $RepoRoot -TemplateRelativePath $TemplateRelativePath
+    $Now = Get-Date
+    $GeneratedAt = $Now.ToString('yyyy-MM-dd HH:mm:ss')
+
+    Write-Log "DeployMode:     $DeployMode"
+    Write-Log "Source commit:  $SourceCommit"
+    Write-Log "KeepAwakeHours: $KeepAwakeHours"
+    Write-Log "MaxDays:        $MaxDays"
+    Write-Log ""
+
+    function ConvertTo-EspQuotedLiteral {
+        param([AllowNull()][AllowEmptyString()][string]$Text)
+        return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent([string]$Text) + "'"
+    }
+
+    $HeaderLines = @(
+        "# PowerDeploy ESP keep-awake - Intune Platform Script (GENERATED; do not edit by hand)"
+        "# Deploy mode   : $DeployMode"
+        "# Source commit : $SourceCommit"
+        "# Generated     : $GeneratedAt"
+        "# Generated by PowerDeploy Setup from Templates\EspKeepAwake-PlatformScript_TEMPLATE.ps1"
+        "# Intune: run as SYSTEM (logged on credentials = No), signature check = No, 64-bit host = Yes, device groups."
+    )
+
+    $StampLines = @(
+        '$PDStamped        = $true'
+        ('$PDDeployMode     = ' + (ConvertTo-EspQuotedLiteral $DeployMode))
+        ('$PDSourceCommit   = ' + (ConvertTo-EspQuotedLiteral $SourceCommit))
+        ('$PDKeepAwakeHours = ' + [string]$KeepAwakeHours)
+        ('$PDMaxDays        = ' + [string]$MaxDays)
+    )
+
+    $Template = [System.IO.File]::ReadAllText($TemplatePath)
+    $HeaderToken = '#__PD_STAMP_HEADER__'
+    $BeginToken  = '#__PD_STAMP_BEGIN__'
+    $EndToken    = '#__PD_STAMP_END__'
+    foreach ($Token in @($HeaderToken, $BeginToken, $EndToken)) {
+        $Count = ([regex]::Matches($Template, [regex]::Escape($Token))).Count
+        if ($Count -ne 1) { Stop-EspKeepAwakeGeneration "The template must contain $Token exactly once (found $Count)." }
+    }
+
+    $BeginAt = $Template.IndexOf($BeginToken, [System.StringComparison]::Ordinal) + $BeginToken.Length
+    $EndAt   = $Template.IndexOf($EndToken, [System.StringComparison]::Ordinal)
+    if ($EndAt -le $BeginAt) { Stop-EspKeepAwakeGeneration "The template's stamp markers are out of order." }
+
+    $NL = "`r`n"
+    $Content = $Template.Substring(0, $BeginAt) + $NL + ($StampLines -join $NL) + $NL + $Template.Substring($EndAt)
+    $Content = $Content.Replace($HeaderToken, ($HeaderLines -join $NL))
+
+    # The script must parse, carry no unreplaced header marker, and assign each stamped value exactly
+    # once with exactly the intended constant. Returns '' when it does, otherwise the reason.
+    $Expected = [ordered]@{
+        '$PDStamped'        = $true
+        '$PDDeployMode'     = $DeployMode
+        '$PDSourceCommit'   = $SourceCommit
+        '$PDKeepAwakeHours' = $KeepAwakeHours
+        '$PDMaxDays'        = $MaxDays
+    }
+    function Test-EspStampedContent {
+        param([AllowEmptyString()][string]$Text)
+
+        if ($Text.Contains($HeaderToken)) { return "The header marker was not replaced." }
+        $ParseErrors = $null
+        $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$ParseErrors)
+        if (@($ParseErrors).Count -gt 0) { return "The generated script does not parse ($(@($ParseErrors).Count) error(s))." }
+
+        foreach ($Name in $Expected.Keys) {
+            $Assignments = @($Ast.FindAll({ param($Node) ($Node -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($Node.Left.Extent.Text -ceq $Name) }, $true))
+            if ($Assignments.Count -ne 1) { return "$Name must be assigned exactly once (found $($Assignments.Count))." }
+            $Right = $Assignments[0].Right
+            if (-not ($Right -is [System.Management.Automation.Language.CommandExpressionAst])) { return "$Name is not a plain value." }
+            $Value = $Right.Expression
+            $Want = $Expected[$Name]
+            if ($Want -is [bool]) {
+                if (-not (($Value -is [System.Management.Automation.Language.VariableExpressionAst]) -and ($Value.VariablePath.UserPath -ceq 'true'))) { return "$Name is not `$true." }
+            } elseif ($Want -is [int]) {
+                if (-not (($Value -is [System.Management.Automation.Language.ConstantExpressionAst]) -and ($Value.Value -is [int]) -and ($Value.Value -eq $Want))) { return "$Name did not survive embedding." }
+            } else {
+                if (-not (($Value -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($Value.Value -ceq $Want))) { return "$Name did not survive embedding." }
+            }
+        }
+        return ''
+    }
+
+    $Problem = Test-EspStampedContent -Text $Content
+    if ($Problem) { Stop-EspKeepAwakeGeneration "$Problem Nothing was saved." }
+
+    $Encoding = New-Object System.Text.UTF8Encoding($true, $true)
+    try {
+        $Bytes = [byte[]]($Encoding.GetPreamble() + $Encoding.GetBytes($Content))
+    } catch {
+        Stop-EspKeepAwakeGeneration "The script cannot be encoded as UTF-8 ($($_.Exception.GetType().Name)). Nothing was saved."
+    }
+    if ($Bytes.Length -ge $MaxBytes) { Stop-EspKeepAwakeGeneration "The generated script is $($Bytes.Length) bytes; Intune platform scripts must be smaller than $MaxBytes bytes. Nothing was saved." }
+
+    if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = "$WorkingDirectory\TEMP\Custom_Scripts_Output" }
+    $SafeCommit = $SourceCommit -replace '[^A-Za-z0-9._-]', '_'
+    $PlatformScriptPath = Join-Path $OutputDirectory ("PowerDeploy-EspKeepAwake_{0}_{1}.ps1" -f $SafeCommit, $Now.ToString('yyyyMMdd_HHmmss'))
+
+    try {
+        if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop | Out-Null }
+        [System.IO.File]::WriteAllBytes($PlatformScriptPath, $Bytes)
+    } catch {
+        if (Test-Path -LiteralPath $PlatformScriptPath) { Remove-Item -LiteralPath $PlatformScriptPath -Force -ErrorAction SilentlyContinue }
+        Stop-EspKeepAwakeGeneration "Could not save the platform script to $PlatformScriptPath ($($_.Exception.GetType().Name))."
+    }
+
+    # Read the SAVED file back (strict UTF-8, BOM required) and check it again.
+    $SavedProblem = ''
+    try {
+        $SavedBytes = [System.IO.File]::ReadAllBytes($PlatformScriptPath)
+        $Preamble = $Encoding.GetPreamble()
+        if (($SavedBytes.Length -lt $Preamble.Length) -or ($SavedBytes[0] -ne $Preamble[0]) -or ($SavedBytes[1] -ne $Preamble[1]) -or ($SavedBytes[2] -ne $Preamble[2])) {
+            $SavedProblem = "The saved file has no UTF-8 BOM."
+        } else {
+            $SavedText = $Encoding.GetString($SavedBytes, $Preamble.Length, $SavedBytes.Length - $Preamble.Length)
+            if ($SavedText -cne $Content) { $SavedProblem = "The saved file does not match the generated script." }
+            else { $SavedProblem = Test-EspStampedContent -Text $SavedText }
+        }
+    } catch {
+        $SavedProblem = "The saved file could not be read back ($($_.Exception.GetType().Name))."
+    }
+    if ($SavedProblem) {
+        Remove-Item -LiteralPath $PlatformScriptPath -Force -ErrorAction SilentlyContinue
+        Stop-EspKeepAwakeGeneration "$SavedProblem The file was deleted."
+    }
+
+    Write-Log "Platform script saved here: $PlatformScriptPath ($($Bytes.Length) bytes)" "SUCCESS"
+    Write-Log ""
+
+    $script:GI_PlatformScript             = $PlatformScriptPath
+    $script:GI_PlatformScriptSourceCommit = $SourceCommit
+    $script:GI_PlatformScriptGeneratedAt  = $GeneratedAt
+    $script:GI_PlatformScriptDeployMode   = $DeployMode
+
+    Write-Log "Return values prepared."
+    Write-Log "   PlatformScript             : $script:GI_PlatformScript"
+    Write-Log "   PlatformScriptSourceCommit : $script:GI_PlatformScriptSourceCommit"
+    Write-Log "   PlatformScriptGeneratedAt  : $script:GI_PlatformScriptGeneratedAt"
+    Write-Log "   PlatformScriptDeployMode   : $script:GI_PlatformScriptDeployMode"
+
+    Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END"
+    Write-Log ""
+
+    $Script:HashPattern = "EspKeepAwakePlatformScript"
+
+    return "BuildMe"
+}
+###
+
+
 ####################################################################
 ### Example: Install Dell Command Update (custom install script) ###
 ####################################################################
@@ -1607,6 +1825,19 @@ if ($result -eq "BuildMe") {
 
         Write-Log "Building return hashtable for OrgRegistryPlatformScript..."
 
+        $result = @{
+            PlatformScript             = $script:GI_PlatformScript
+            PlatformScriptSourceCommit = $script:GI_PlatformScriptSourceCommit
+            PlatformScriptGeneratedAt  = $script:GI_PlatformScriptGeneratedAt
+            PlatformScriptDeployMode   = $script:GI_PlatformScriptDeployMode
+        }
+
+
+    } elseif ($Script:HashPattern -eq "EspKeepAwakePlatformScript"){
+
+        Write-Log "Building return hashtable for EspKeepAwakePlatformScript..."
+
+        # Same keys as OrgRegistryPlatformScript, so Setup.ps1 handles both the same way.
         $result = @{
             PlatformScript             = $script:GI_PlatformScript
             PlatformScriptSourceCommit = $script:GI_PlatformScriptSourceCommit

@@ -110,6 +110,10 @@ $PrinterIntuneHelpersScriptPath = "$RepoRoot\Other_Tools\Printer-Intune_Helpers.
 $OrgRegistryIntuneHelpersScriptPath = "$RepoRoot\Other_Tools\OrgRegistry-Intune_Helpers.ps1"
 # Path to the org registry scripts API upload (Intune Remediation and Intune Platform Script) (dot-sourced below: functions only)
 $OrgRegistryUploadScriptPath = "$RepoRoot\Other_Tools\Upload-InTuneOrgRegistryScripts.ps1"
+# Path to the shared ESP keep-awake Intune naming (display name, description, file name) (dot-sourced below: functions only)
+$EspKeepAwakeIntuneHelpersScriptPath = "$RepoRoot\Other_Tools\EspKeepAwake-Intune_Helpers.ps1"
+# Path to the ESP keep-awake Intune Platform Script API upload (dot-sourced below: functions only)
+$EspKeepAwakeUploadScriptPath = "$RepoRoot\Other_Tools\Upload-InTuneEspKeepAwakeScript.ps1"
 # Path to the bulk printer tools: bulk create from PrinterData.json, bulk delete (dot-sourced below: functions only)
 $PrinterIntuneBulkScriptPath = "$RepoRoot\Other_Tools\Printer-IntuneBulk.ps1"
 # Path to the built-in sheet editor the bulk tools use when no program opens .csv files (dot-sourced below: functions only)
@@ -260,6 +264,59 @@ try {
 } Catch {
 
     $OrgRegistryUploadLoadError = $_.Exception.Message
+
+}
+
+# Shared ESP keep-awake Intune naming, loaded the same way. EspKeepAwake--InTune-Setup names the
+# Intune Platform Script with these; a load failure is shown straight away and that wizard stops
+# before generating anything.
+$EspKeepAwakeIntuneHelpersLoadError = $null
+
+try {
+
+    if (-not (Test-Path -LiteralPath $EspKeepAwakeIntuneHelpersScriptPath)) {
+        throw "The shared ESP keep-awake Intune naming was not found at $EspKeepAwakeIntuneHelpersScriptPath"
+    }
+    . $EspKeepAwakeIntuneHelpersScriptPath
+
+    if (-not (Get-Command -Name 'Get-PDEspKeepAwakeIntuneDisplayName' -CommandType Function -ErrorAction SilentlyContinue)) {
+        throw "EspKeepAwake-Intune_Helpers.ps1 loaded without defining Get-PDEspKeepAwakeIntuneDisplayName; it may be from a different version."
+    }
+
+} Catch {
+
+    $EspKeepAwakeIntuneHelpersLoadError = $_.Exception.Message
+    Write-Host "WARNING: $EspKeepAwakeIntuneHelpersLoadError" -ForegroundColor Yellow
+    Write-Host "WARNING: EspKeepAwake--InTune-Setup will not work until this is fixed." -ForegroundColor Yellow
+
+}
+
+# The ESP keep-awake API upload (automatic setup via API and the deletion list in
+# EspKeepAwake--InTune-Setup). Built on the org registry scripts upload, so it is optional the same
+# way: a problem here only disables those two options, which say why; the guided manual steps keep
+# working.
+$EspKeepAwakeUploadLoadError = $null
+
+try {
+
+    if ($OrgRegistryUploadLoadError) {
+        throw $OrgRegistryUploadLoadError
+    }
+    if ($EspKeepAwakeIntuneHelpersLoadError) {
+        throw $EspKeepAwakeIntuneHelpersLoadError
+    }
+    if (-not (Test-Path -LiteralPath $EspKeepAwakeUploadScriptPath)) {
+        throw "The ESP keep-awake script uploader was not found at $EspKeepAwakeUploadScriptPath"
+    }
+    . $EspKeepAwakeUploadScriptPath
+
+    if (-not (Get-Command -Name 'Invoke-PDEspKeepAwakeUpload' -CommandType Function -ErrorAction SilentlyContinue)) {
+        throw "Upload-InTuneEspKeepAwakeScript.ps1 loaded without defining Invoke-PDEspKeepAwakeUpload; it may be from a different version."
+    }
+
+} Catch {
+
+    $EspKeepAwakeUploadLoadError = $_.Exception.Message
 
 }
 
@@ -5889,6 +5946,596 @@ Function OrganizationRegistryEntries--InTune-Setup{
 
     }
     # <<< END MARKED FOR FUTURE DELETION (org registry Intune Platform Script, 2026-11) <<<
+
+    Write-Log ""
+    Write-Log "Done. Give the assigned devices time to receive the changes, and check their status in the Intune admin center." "SUCCESS"
+    Write-Log ""
+    Pause
+
+}
+
+# ---------------------------------------------------------------------------
+# EspKeepAwake--InTune-Setup helpers. No name here contains "--" (the menu is built from functions
+# whose names do). None of them calls exit. The org registry wizard's generic helpers are reused:
+# Read-OrgRegistryMenuChoice, Read-OrgRegistryYesNo, Write-OrgRegistryDescriptionLines,
+# Read-OrgRegistryCopyChoice, Show-OrgRegistryUploadReview and Show-OrgRegistryMaaGuidance.
+# ---------------------------------------------------------------------------
+
+Function Test-EspKeepAwakeApiReady {
+    # Whether the Intune API can be offered, without asking anything or touching the network.
+    # { Ready; Reason }. The ESP keep-awake upload is built on the org registry upload, so that one's
+    # readiness (Intune API loaded, a client secret stored) applies too.
+    if ($EspKeepAwakeUploadLoadError) {
+        return [pscustomobject]@{ Ready = $false; Reason = "$EspKeepAwakeUploadLoadError" }
+    }
+    return (Test-OrgRegistryApiReady)
+}
+
+Function Connect-EspKeepAwakeApi {
+    # The checks before any API call: a stored client secret, the renewal offer
+    # (Confirm-GraphUploadSecretFresh), then the token and its application roles
+    # (Get-PDOrgRegistryAuthContext). Returns the engine's auth object, or $null after saying why.
+    param([Parameter(Mandatory = $true)][string]$Purpose)
+
+    $Ready = Test-EspKeepAwakeApiReady
+    if (-not $Ready.Ready) {
+        Write-Log "$Purpose is not available: $($Ready.Reason)" 'WARNING'
+        return $null
+    }
+
+    if (-not (Confirm-GraphUploadSecretFresh)) {
+        Write-Log ""
+        Write-Log "$Purpose needs a client secret that has not expired. The client secret is set up and rotated with InTuneAPI--Setup-and-Manage." 'WARNING'
+        return $null
+    }
+
+    try {
+        $Auth = Get-PDOrgRegistryAuthContext
+        foreach ($Warning in @($Auth.Warnings)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$Warning)) { Write-Log $Warning 'WARNING' }
+        }
+        return $Auth
+    } Catch {
+        Show-GraphUploadError -Failure (Get-PDOrgRegistryErrorText -ErrorRecord $_)
+        Write-Log ""
+        Write-Log "The client secret is set up and rotated with InTuneAPI--Setup-and-Manage." 'WARNING'
+        return $null
+    }
+}
+
+Function Show-EspKeepAwakeGuidedPlatformScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$PlatformScript,
+        [Parameter(Mandatory = $true)][string]$DisplayName,
+        [Parameter(Mandatory = $true)][string]$ExistingName,
+        [Parameter(Mandatory = $true)][string]$Description,
+        [Parameter(Mandatory = $true)][string]$DeployMode
+    )
+
+    Clear
+    Write-Log ""
+    Write-Log "==========================================================================================="
+    Write-Log "UPLOAD ESP KEEP-AWAKE PLATFORM SCRIPT TO INTUNE"
+    Write-Log "==========================================================================================="
+    Write-Log ""
+    Write-Log "The Intune Platform Script keeps devices awake during the Autopilot account setup phase, then restores the normal power plan and removes itself. It needs no Git and no network on the device, and it holds no secrets."
+    Write-Log ""
+    Write-Log "Platform script file: $PlatformScript"
+    Write-Log ""
+    Write-Log "1. In the Intune admin center, go to Devices > Scripts and remediations, then select the Platform scripts tab."
+    Write-Log "   Direct link: https://intune.microsoft.com/#view/Microsoft_Intune_DeviceSettings/DevicesWindowsMenu/~/powershell"
+    Write-Log ""
+    Write-Log "2. Look for the ESP keep-awake Intune Platform Script for this deploy mode ($DeployMode): ""$ExistingName"""
+    Write-Log ""
+    Write-Log "Keep only one ESP keep-awake Intune Platform Script per deploy mode. If one already exists, update it instead of adding a second one. A device that receives two copies is not harmed: the second copy finds keep-awake already active." 'WARNING'
+    Write-Log ""
+
+    if (Read-OrgRegistryYesNo -Question "Do you need to create a new ESP keep-awake Intune Platform Script for this deploy mode ($DeployMode)?") {
+
+        Write-Log ""
+        Write-Log "To create the Intune Platform Script:"
+        Write-Log ""
+        Write-Log "   1. Click ""Add"", then select ""Windows 10 and later""."
+        Write-Log ""
+        Write-Log "   2. Name: ""$DisplayName"""
+        Write-Log ""
+        Write-Log "   3. Description (copy all lines):"
+        Write-OrgRegistryDescriptionLines -Description $Description
+        Write-Log ""
+        Write-Log "   4. Click Next to go to the Script settings page."
+        Write-Log ""
+        Write-Log "   5. For ""Script location"", select: $PlatformScript"
+        Write-Log ""
+        Write-Log "   6. For ""Run this script using the logged on credentials"", select: No"
+        Write-Log ""
+        Write-Log "   7. For ""Enforce script signature check"", select: No"
+        Write-Log ""
+        Write-Log "   8. For ""Run script in 64-bit PowerShell host"", select: Yes"
+        Write-Log ""
+        Write-Log "   9. Click Next to go to the Scope tags page. Add scope tags if the tenant uses them."
+        Write-Log ""
+        Write-Log "  10. Click Next to go to the Assignments page. Assign a device group that contains the Autopilot devices (or All devices). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. It changes nothing on devices that have already finished setup. Start with a small test group of devices."
+        Write-Log ""
+        Write-Log "  11. Click Next, then ""Add""."
+        Write-Log ""
+
+    } else {
+
+        Write-Log ""
+        Write-Log "To update the existing Intune Platform Script, open it, select Properties, and edit each section:"
+        Write-Log ""
+        Write-Log "   1. Basics:"
+        Write-Log "        Name: ""$DisplayName"""
+        Write-Log "        Description (copy all lines):"
+        Write-OrgRegistryDescriptionLines -Description $Description -Indent '            '
+        Write-Log ""
+        Write-Log "   2. Script settings:"
+        Write-Log "        Script location: $PlatformScript"
+        Write-Log "        Run this script using the logged on credentials: No"
+        Write-Log "        Enforce script signature check: No"
+        Write-Log "        Run script in 64-bit PowerShell host: Yes"
+        Write-Log ""
+        Write-Log "   3. Assignments: a device group that contains the Autopilot devices (or All devices). Device groups run it in the device setup phase, so the device is already kept awake when account setup starts."
+        Write-Log ""
+        Write-Log "   4. Click ""Review + save"", then ""Save""."
+        Write-Log ""
+
+    }
+
+    Pause
+}
+
+Function Read-EspKeepAwakeAssignment {
+    # The group prompt for the ESP keep-awake Intune Platform Script. Returns { Cancelled; Keep; Targets; Lines }.
+    param(
+        [Parameter(Mandatory = $true)][object]$Plan,
+        [Parameter(Mandatory = $true)][object]$KeepOption,
+        [AllowNull()][object]$AuthContext
+    )
+
+    $Type = [string]@($Plan.Entries)[0].Type
+
+    While ($true) {
+
+        Write-Log ""
+        if ($KeepOption.Available) {
+            Write-Log "Current assignments:"
+            foreach ($Line in @(Get-PDOrgRegistryAssignmentLines -Type $Type -Assignments @($KeepOption.Assignments) -AuthContext $AuthContext)) { Write-Log "     $Line" }
+            Write-Log ""
+        } elseif (-not [string]::IsNullOrWhiteSpace([string]$KeepOption.Reason) -and @($Plan.Entries | Where-Object { $_.Action -eq 'Update' }).Count -gt 0) {
+            Write-Log $KeepOption.Reason
+        }
+
+        $Note = @("NOTE: Use device groups that contain the Autopilot devices (or /AllDevices). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. It changes nothing on devices that have already finished setup.")
+        if ($KeepOption.Available) { $Note += "Press Enter to keep the current assignments, or type exit to cancel." }
+        else { $Note += "Type exit to cancel." }
+
+        $Prompt = "Enter the groups to assign the ESP keep-awake Intune Platform Script to, separated by ';' (for example: Test Devices; Lab Devices). Use exact group names or object IDs, or /AllDevices or /AllUsers for Intune's built-in targets."
+        [string[]]$Terms = @(Read-IntuneGroupList -Intent 'Groups' -Prompt $Prompt -Note $Note)
+
+        if ($Terms.Count -eq 1 -and $Terms[0] -ieq 'exit') {
+            return [pscustomobject]@{ Cancelled = $true; Keep = $false; Targets = @(); Lines = @() }
+        }
+
+        if ($Terms.Count -eq 0) {
+            if ($KeepOption.Available) {
+                $Lines = @(Get-PDOrgRegistryAssignmentLines -Type $Type -Assignments @($KeepOption.Assignments) -AuthContext $AuthContext)
+                $Targets = @(@($KeepOption.Assignments) | ForEach-Object { Get-PDGraphPropertyValue -Object $_ -Name 'target' })
+                return [pscustomobject]@{ Cancelled = $false; Keep = $true; Targets = $Targets; Lines = $Lines }
+            }
+            Write-Log "Enter at least one group." 'ERROR'
+            continue
+        }
+
+        try {
+            $Resolved = @(Resolve-PDGraphGroups -RequiredGroups $Terms -AuthContext $AuthContext -Stage 'Groups')
+            $Targets = @(ConvertTo-PDOrgRegistryTargets -ResolvedGroups $Resolved)
+        } Catch {
+            Show-GraphUploadError -Failure (Get-PDOrgRegistryErrorText -ErrorRecord $_)
+            continue
+        }
+
+        $Lines = @()
+        foreach ($Group in $Resolved) {
+            if (([string]$Group.Id).StartsWith('/')) { $Lines += [string]$Group.DisplayName } else { $Lines += ('{0} ({1})' -f $Group.DisplayName, $Group.Id) }
+        }
+        return [pscustomobject]@{ Cancelled = $false; Keep = $false; Targets = $Targets; Lines = $Lines }
+    }
+}
+
+Function Invoke-EspKeepAwakeIntuneDeletionList {
+    # The deletion list (every ESP keep-awake Intune Platform Script, all deploy modes). Objects just
+    # uploaded are listed and cannot be selected. Nothing is pre-selected and no backup file is
+    # written: each object's name, ID and assignments go to the Setup log before it is deleted.
+    param(
+        [AllowNull()][object]$AuthContext,
+        [AllowEmptyCollection()][string[]]$JustUploadedIds = @()
+    )
+
+    $EngineLog = { param($Message, $Level) Write-Log $Message $Level -LogOnly }
+
+    Write-Log ""
+    Write-Log "==========================================================================================="
+    Write-Log "ESP KEEP-AWAKE PLATFORM SCRIPTS IN INTUNE"
+    Write-Log "==========================================================================================="
+    Write-Log ""
+    Write-Log "Reading the ESP keep-awake Intune Platform Scripts in Intune..."
+
+    try {
+        $Inventory = @(Get-PDEspKeepAwakeIntuneObjects -AuthContext $AuthContext)
+    } Catch {
+        Show-GraphUploadError -Failure (Get-PDOrgRegistryErrorText -ErrorRecord $_)
+        Write-Log "Nothing was deleted." 'WARNING'
+        return
+    }
+
+    $List = @(Get-PDOrgRegistryDeletionList -Inventory $Inventory -JustUploadedIds $JustUploadedIds)
+
+    Write-Log ""
+    Write-Log "Every Intune Platform Script whose name starts with ""POWERDEPLOY ESP KEEP-AWAKE:"", in all deploy modes."
+    Write-Log ""
+
+    if ($List.Count -eq 0) {
+        Write-Log "There are none in Intune." 'WARNING'
+        return
+    }
+
+    foreach ($Item in $List) {
+        $Mark = ''
+        if ($Item.JustUploaded) { $Mark = ' (just uploaded)' }
+        Write-Log ("{0,3}. {1}{2}" -f $Item.Number, $Item.DisplayName, $Mark)
+        Write-Log ("     Deploy mode: {0} | Commit: {1} | Last modified: {2}" -f $Item.DeployMode, $Item.Commit, $Item.LastModified)
+        Write-Log ("     ID: {0}" -f $Item.Id)
+        Write-Log ("     Groups: {0}" -f (@($Item.AssignmentLines) -join '; '))
+    }
+    Write-Log ""
+
+    if (@($List | Where-Object { $_.Selectable }).Count -eq 0) {
+        Write-Log "Only the Intune Platform Script just uploaded is in Intune, so there is nothing to delete."
+        return
+    }
+
+    While ($true) {
+        Write-Log "Enter the numbers to delete, separated by commas, or press Enter to delete nothing." 'WARNING'
+        $Answer = [string](Read-Host "Numbers")
+        $Selection = ConvertFrom-PDOrgRegistryDeletionSelection -Text $Answer -List $List
+        if (@($Selection.Errors).Count -gt 0) {
+            foreach ($Problem in @($Selection.Errors)) { Write-Log $Problem 'ERROR' }
+            continue
+        }
+        break
+    }
+
+    $Selected = @($Selection.Selected)
+    if ($Selected.Count -eq 0) {
+        Write-Log "Nothing was deleted."
+        return
+    }
+
+    Write-Log ""
+    Write-Log "These will be deleted from Intune:" 'WARNING'
+    foreach ($Item in $Selected) { Write-Log ("     {0}. {1} ({2})" -f $Item.Number, $Item.DisplayName, $Item.Id) }
+    Write-Log "Deleting them changes nothing on devices: a device that is still kept awake restores its normal power plan on its own when account setup finishes or its time limit passes. Devices that have not run the script yet no longer receive it."
+    Write-Log ""
+
+    if (-not (Read-GraphUploadYesNo -Question ("Delete {0} object(s) from Intune now?" -f $Selected.Count) -Default $false)) {
+        Write-Log "Nothing was deleted."
+        return
+    }
+
+    Write-Log ""
+    $Blocked = $false
+    $Deleted = 0
+    foreach ($Item in $Selected) {
+        $Outcome = Remove-PDEspKeepAwakeIntuneObject -AuthContext $AuthContext -Entry $Item -Log $EngineLog
+        switch ([string]$Outcome.Result) {
+            'Deleted'     { Write-Log ("Deleted: {0} ({1})" -f $Item.DisplayName, $Item.Id) 'SUCCESS'; $Deleted++ }
+            'AlreadyGone' { Write-Log ("Already gone from Intune: {0} ({1})" -f $Item.DisplayName, $Item.Id) 'WARNING' }
+            default {
+                Write-Log ("Not deleted: {0} ({1}). {2}" -f $Item.DisplayName, $Item.Id, $Outcome.Message) 'ERROR'
+                if ($Outcome.ApprovalRequired) { $Blocked = $true }
+            }
+        }
+    }
+    if ($Blocked) { Show-OrgRegistryMaaGuidance }
+    if ($Deleted -gt 0) { Write-Log "The Setup log records the name, ID and assignments of each object before it was deleted: $LogPath" }
+}
+
+Function Invoke-EspKeepAwakeIntuneDeletion {
+    # The first question's "View and delete": no deploy mode and no script, only the deletion list.
+    Clear
+
+    $Auth = Connect-EspKeepAwakeApi -Purpose 'Viewing and deleting ESP keep-awake Intune Platform Scripts'
+    if ($null -eq $Auth) { Pause; return }
+
+    Invoke-EspKeepAwakeIntuneDeletionList -AuthContext $Auth.AuthContext -JustUploadedIds @()
+    Write-Log ""
+    Pause
+}
+
+Function Invoke-EspKeepAwakeIntuneAutoUpload {
+    <#
+        Automatic setup via API for the ESP keep-awake Intune Platform Script
+        (Other_Tools\Upload-InTuneEspKeepAwakeScript.ps1 does the Graph work). Returns { Reason;
+        Pending }: Pending is $true when it was not set up and verified. Reason is NotReady when the
+        API could not be used at all (the caller then goes straight to the guided manual steps);
+        otherwise the caller offers them.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$DeployMode,
+        [Parameter(Mandatory = $true)][string]$PlatformScript,
+        [Parameter(Mandatory = $true)][hashtable]$Metadata,
+        # SHA256 of the script file taken right after it was generated. When given, a file that no
+        # longer matches is not uploaded (Reason = Changed), and no guided steps are offered for it.
+        [AllowEmptyString()][string]$ExpectedSha256 = ''
+    )
+
+    $Outcome = [pscustomobject]@{ Reason = 'NotReady'; Pending = $true }
+    $EngineLog = { param($Message, $Level) Write-Log $Message $Level -LogOnly }
+
+    Clear
+    Write-Log "==========================================================================================="
+    Write-Log "AUTOMATIC SETUP VIA API"
+    Write-Log "==========================================================================================="
+    Write-Log ""
+
+    $Auth = Connect-EspKeepAwakeApi -Purpose 'Automatic setup via API'
+    if ($null -eq $Auth) { return $Outcome }
+
+    $Outcome.Reason = 'Stopped'
+    $Writing = $false
+
+    try {
+
+        Write-Log "Reading the ESP keep-awake Intune Platform Scripts in Intune..."
+        $Inventory = @(Get-PDEspKeepAwakeIntuneObjects -AuthContext $Auth.AuthContext)
+        $Plan = New-PDEspKeepAwakeUploadPlan -Inventory $Inventory -DeployMode $DeployMode
+
+        if ($Plan.NeedsChoice) {
+            $Pick = Read-OrgRegistryCopyChoice -Entry @($Plan.Entries)[0] -DeployMode $DeployMode
+            if ([string]::IsNullOrWhiteSpace($Pick)) {
+                Write-Log "Cancelled. Nothing was changed in Intune." 'WARNING'
+                return $Outcome
+            }
+            $Plan = New-PDEspKeepAwakeUploadPlan -Inventory $Inventory -DeployMode $DeployMode -SelectedId $Pick
+        }
+
+        $Entry = @($Plan.Entries)[0]
+        Write-Log ""
+        if ($Entry.Action -eq 'Create') {
+            Write-Log ("{0}: none exists for deploy mode {1}, so a new one will be created." -f $Entry.TypeLabel, $DeployMode)
+        } else {
+            Write-Log ("{0}: the existing one will be updated: {1} ({2})" -f $Entry.TypeLabel, $Entry.Target.DisplayName, $Entry.Target.Id)
+        }
+
+        $KeepOption = Get-PDOrgRegistryKeepOption -Plan $Plan
+
+        # Groups, then the overlap check. A shared group is only a warning (a second copy on a device
+        # is harmless); answering n goes back to the groups.
+        While ($true) {
+            $Assignment = Read-EspKeepAwakeAssignment -Plan $Plan -KeepOption $KeepOption -AuthContext $Auth.AuthContext
+            if ($Assignment.Cancelled) {
+                Write-Log "Cancelled. Nothing was changed in Intune." 'WARNING'
+                return $Outcome
+            }
+
+            $Overlaps = @(Find-PDOrgRegistryAssignmentOverlap -Inventory $Inventory -Plan $Plan -Targets @($Assignment.Targets) -AuthContext $Auth.AuthContext)
+            if ($Overlaps.Count -eq 0) { break }
+
+            Write-Log ""
+            Write-Log "Other ESP keep-awake Intune Platform Scripts are already assigned to a group this upload uses:" 'WARNING'
+            foreach ($Overlap in $Overlaps) {
+                Write-Log ("     {0} (deploy mode: {1})" -f $Overlap.DisplayName, $(if ([string]::IsNullOrWhiteSpace([string]$Overlap.DeployMode)) { '(name not recognized)' } else { $Overlap.DeployMode })) 'WARNING'
+                Write-Log ("        ID: {0} | Shared group: {1}" -f $Overlap.Id, $Overlap.SharedTarget) 'WARNING'
+            }
+            Write-Log "A device in both groups runs both copies. That is harmless (the second copy finds keep-awake already active), but one copy per device is enough."
+            Write-Log ""
+            if (Read-GraphUploadYesNo -Question 'Continue with these groups?' -Default $true -Note 'Answer n to enter the groups again.') { break }
+        }
+
+        # Fingerprint of the file the review covers; the engine refuses it if it changes after this.
+        # It must still be the file the generator wrote: it runs as SYSTEM on every assigned device.
+        $ScriptFile = Get-PDOrgRegistryFileFingerprint -Path $PlatformScript
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and ([string]$ScriptFile.Sha256 -ne $ExpectedSha256.Trim().ToUpperInvariant())) {
+            Write-Log "The ESP keep-awake script file changed after it was generated, so it was not uploaded. Nothing was changed in Intune. Run EspKeepAwake--InTune-Setup again to generate a new one: $PlatformScript" 'ERROR'
+            $Outcome.Reason = 'Changed'
+            $Outcome.Pending = $false
+            return $Outcome
+        }
+
+        Show-OrgRegistryUploadReview -Plan $Plan -Metadata @{ PlatformScript = $Metadata } -Assignment $Assignment -Auth $Auth
+
+        if (-not (Read-GraphUploadYesNo -Question 'Make these changes in Intune now?' -Default $false)) {
+            Write-Log "Cancelled. Nothing was changed in Intune." 'WARNING'
+            return $Outcome
+        }
+
+        Write-Log ""
+        Write-Log "Writing to Intune, then reading everything back to check it..."
+        Write-Log ""
+
+        $UploadArguments = @{ AuthContext = $Auth.AuthContext; Plan = $Plan; Metadata = $Metadata; ScriptFile = $ScriptFile; Log = $EngineLog }
+        if ($Assignment.Keep) { $UploadArguments['KeepAssignments'] = $true } else { $UploadArguments['Targets'] = @($Assignment.Targets) }
+        $Writing = $true
+        $Result = Invoke-PDEspKeepAwakeUpload @UploadArguments
+
+        foreach ($Object in @($Result.Objects)) {
+            if ($Object.Status -eq 'Verified') {
+                $Done = 'updated'
+                if ($Object.Action -eq 'Create') { $Done = 'created' }
+                Write-Log ("{0} {1}, assigned and verified." -f $Object.TypeLabel, $Done) 'SUCCESS'
+                Write-Log ("     Name: {0}" -f $Object.DisplayName)
+                Write-Log ("     ID: {0}" -f $Object.Id)
+                Write-Log ("     Intune admin center: {0}" -f $Object.PortalUrl)
+            } elseif ($Object.Status -eq 'Failed') {
+                Write-Log ("{0}: the automatic setup failed." -f $Object.TypeLabel) 'ERROR'
+                Show-GraphUploadError -Failure $Object.Message
+            } else {
+                Write-Log ("{0}: {1}" -f $Object.TypeLabel, $Object.Message) 'WARNING'
+            }
+            Write-Log ""
+        }
+
+        if ($Result.ApprovalRequired) { Show-OrgRegistryMaaGuidance }
+
+        if ($Result.Success) {
+            $Outcome.Reason = 'Done'
+            $Outcome.Pending = $false
+            Pause
+            $JustUploaded = @(@($Result.Objects) | ForEach-Object { [string]$_.Id })
+            Invoke-EspKeepAwakeIntuneDeletionList -AuthContext $Auth.AuthContext -JustUploadedIds $JustUploaded
+            Write-Log ""
+        } else {
+            $Outcome.Reason = 'Failed'
+        }
+
+        return $Outcome
+
+    } Catch {
+
+        Show-GraphUploadError -Failure (Get-PDOrgRegistryErrorText -ErrorRecord $_)
+        if ($Writing) { Write-Log "The results above show what was changed in Intune." 'WARNING' }
+        else { Write-Log "Nothing was changed in Intune." 'WARNING' }
+        return $Outcome
+
+    }
+}
+
+# Keeps devices awake during the Autopilot ESP account setup phase (Templates\EspKeepAwake-PlatformScript_TEMPLATE.ps1,
+# generated by Other_Tools\Generate_Install-Command.ps1 EspKeepAwakePlatformScript) and sets it up in Intune.
+Function EspKeepAwake--InTune-Setup {
+
+    # The Intune Platform Script's name and description come from Other_Tools\EspKeepAwake-Intune_Helpers.ps1
+    if ($EspKeepAwakeIntuneHelpersLoadError) {
+        Write-Log "EspKeepAwake--InTune-Setup cannot run: $EspKeepAwakeIntuneHelpersLoadError" "ERROR"
+        return
+    }
+
+    Write-Log "==========================================================================================="
+    Write-Log "SCRIPT: $LocalFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | START"
+    Write-Log "==========================================================================================="
+    Write-Log ""
+    Write-Log "ESP KEEP-AWAKE - INTUNE SETUP"
+    Write-Log ""
+    Write-Log "Keeps devices awake during the account setup phase of the Windows Autopilot Enrollment Status Page (ESP)."
+    Write-Log ""
+    Write-Log "Why: account setup follows the device's normal power plan. Once the display turns off and a Modern Standby device goes to sleep, the network drops and app installs stall or fail."
+    Write-Log "What: an Intune Platform Script switches a device that is still in Autopilot setup to a temporary power plan (display off, sleep and hibernate: never). A scheduled task restores the normal power plan and removes itself when account setup finishes or a time limit passes."
+    Write-Log "It changes nothing on devices that have already finished setup. It holds no secrets and needs no Git and no network on the device."
+    Write-Log ""
+    Write-Log "What do you want to do?" 'WARNING'
+    Write-Log ""
+    Write-Log "     1 - Generate the ESP keep-awake Intune Platform Script and set it up"
+    Write-Log "     2 - View and delete existing ESP keep-awake Intune Platform Scripts"
+    Write-Log ""
+
+    if ((Read-OrgRegistryMenuChoice -Choices @('1', '2')) -eq '2') {
+        Invoke-EspKeepAwakeIntuneDeletion
+        return
+    }
+
+    # The deploy mode names the Intune Platform Script and is stamped into it.
+    $RepoUrl = Set-URL
+
+    Write-Log ""
+    Write-Log "Generating the ESP keep-awake script file for the Intune Platform Script..."
+    Write-Log ""
+
+        # Only DeployMode: the generator refuses anything else, and it logs every value it receives.
+        # The repository URL goes without credentials: this script does not use it, and the generator
+        # logs it (Get-PDEspKeepAwakeGeneratorRepoUrl).
+        $PlatformReturn = @(& $GenerateInstallCommand_ScriptPath `
+        -DesiredFunction "EspKeepAwakePlatformScript" `
+        -RepoURL (Get-PDEspKeepAwakeGeneratorRepoUrl -Url $RepoUrl) `
+        -RepoNickName $Global:TargetRepoNickName `
+        -RepoBranch $Global:RepoBranch `
+        -TargetWorkingDirectory $Global:TargetWorkingDirectory `
+        -FunctionParams @{ DeployMode = $Global:DeployMode }) | Select-Object -Last 1
+
+        if ((-not ($PlatformReturn -is [hashtable])) -or [string]::IsNullOrWhiteSpace($PlatformReturn.PlatformScript) -or (-not (Test-Path -LiteralPath $PlatformReturn.PlatformScript))) {
+            Write-Log "The ESP keep-awake script file could not be generated. See the Generator_Logs folder for details." "ERROR"
+            return
+        }
+        if ([string]$PlatformReturn.PlatformScriptDeployMode -cne [string]$Global:DeployMode) {
+            Write-Log "The ESP keep-awake script file was generated for a different deploy mode ($($PlatformReturn.PlatformScriptDeployMode), not $Global:DeployMode). Nothing was set up." "ERROR"
+            return
+        }
+
+        $PlatformScript = $PlatformReturn.PlatformScript
+        # Pinned now, so the API upload can refuse a file that changed while the questions were asked.
+        $PlatformScriptSha256 = ''
+        try { $PlatformScriptSha256 = [string](Get-FileHash -LiteralPath $PlatformScript -Algorithm SHA256 -ErrorAction Stop).Hash } Catch { $PlatformScriptSha256 = '' }
+        if ([string]::IsNullOrWhiteSpace($PlatformScriptSha256)) {
+            Write-Log "The ESP keep-awake script file could not be read after it was generated: $PlatformScript" "ERROR"
+            return
+        }
+        $PlatformScriptSourceCommit = $PlatformReturn.PlatformScriptSourceCommit
+        if ([string]::IsNullOrWhiteSpace($PlatformScriptSourceCommit)) { $PlatformScriptSourceCommit = Get-PDEspKeepAwakeSourceCommit -RepoRoot $RepoRoot }
+        $PlatformScriptGeneratedAt = $PlatformReturn.PlatformScriptGeneratedAt
+
+    # Name, description and file name (Other_Tools\EspKeepAwake-Intune_Helpers.ps1)
+    $DisplayName = Get-PDEspKeepAwakeIntuneDisplayName -DeployMode $Global:DeployMode -SourceCommit $PlatformScriptSourceCommit
+    $Description = Get-PDEspKeepAwakeIntuneDescription -DeployMode $Global:DeployMode -SourceCommit $PlatformScriptSourceCommit -GeneratedAt $PlatformScriptGeneratedAt
+    $FileName = Get-PDEspKeepAwakePlatformScriptFileName -SourceCommit $PlatformScriptSourceCommit
+    # How an existing copy for this deploy mode is named, whatever its [VER: ...]
+    $ExistingName = Get-PDEspKeepAwakeIntuneDisplayName -DeployMode $Global:DeployMode -SourceCommit '...'
+
+    Clear
+    Write-Log ""
+    Write-Log "The ESP keep-awake script file has been created." "SUCCESS"
+    Write-Log ""
+    Write-Log "Platform script file: $PlatformScript"
+    Write-Log ""
+
+    # Automatic setup via API is offered only when this PC has a client secret stored.
+    $Pending = $true
+    $Api = Test-EspKeepAwakeApiReady
+
+    if ($Api.Ready) {
+
+        Write-Log "How do you want to set it up?" 'WARNING'
+        Write-Log ""
+        Write-Log "     1 - Guided manual steps"
+        Write-Log "     2 - Automatic via API"
+        Write-Log ""
+
+        if ((Read-OrgRegistryMenuChoice -Choices @('1', '2')) -eq '2') {
+
+            $Metadata = @{ DisplayName = $DisplayName; Description = $Description; FileName = $FileName }
+            $Outcome = Invoke-EspKeepAwakeIntuneAutoUpload -DeployMode $Global:DeployMode -PlatformScript $PlatformScript -Metadata $Metadata -ExpectedSha256 $PlatformScriptSha256
+            $Pending = [bool]$Outcome.Pending
+
+            # A script file that changed after it was generated is never offered for upload by hand either.
+            if ($Outcome.Reason -eq 'Changed') {
+                Write-Log ""
+                Pause
+                return
+            }
+
+            if ($Pending) {
+                Write-Log ""
+                if ($Outcome.Reason -eq 'NotReady') {
+                    Write-Log "Continuing with the guided manual steps." 'WARNING'
+                    Pause
+                } elseif (-not (Read-GraphUploadYesNo -Question "Show the guided manual steps for the ESP keep-awake Intune Platform Script?" -Default $true)) {
+                    $Pending = $false
+                }
+            }
+        }
+
+    } else {
+
+        Write-Log "Automatic setup via API is not available: $($Api.Reason)" 'WARNING'
+        Write-Log "Continuing with the guided manual steps." 'WARNING'
+        Write-Log ""
+        Pause
+
+    }
+
+    if ($Pending) {
+        Show-EspKeepAwakeGuidedPlatformScript -PlatformScript $PlatformScript -DisplayName $DisplayName `
+            -ExistingName $ExistingName -Description $Description -DeployMode $Global:DeployMode
+    }
 
     Write-Log ""
     Write-Log "Done. Give the assigned devices time to receive the changes, and check their status in the Intune admin center." "SUCCESS"

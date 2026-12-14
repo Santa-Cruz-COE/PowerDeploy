@@ -1,0 +1,1462 @@
+#__PD_STAMP_HEADER__
+
+<#
+
+.SYNOPSIS
+    Intune Platform Script: keeps a device awake while Windows Autopilot account setup runs, then
+    puts the original power plan back. Self-contained (no Git, no network, no secrets).
+
+.DESCRIPTION
+    Why this exists: during the Enrollment Status Page (ESP) account setup phase, Windows uses the
+    normal power plan. After an inactivity lock the display turns off and a Modern Standby device
+    goes to sleep, the network drops, and app installs that need the network (PowerDeploy's Git
+    pull among them) fail or stall for hours. The device setup phase runs in OOBE, which keeps the
+    device awake; only account setup is exposed.
+
+    What it does (apply, the default):
+      1. Requires administrator rights (SYSTEM qualifies). Not elevated: exit 1, nothing changed.
+      2. Autopilot check (skipped with -Force). Reads
+         HKLM\SOFTWARE\Microsoft\Enrollments\<id>\FirstSync for every enrollment. Nothing is
+         changed (exit 0) when no FirstSync key exists (not an ESP enrollment), when any
+         FirstSync\<user SID> subkey has IsSyncDone = 1 (account setup already finished), or when
+         SkipUserStatusPage is non-zero (account setup page not shown, or already finished).
+         The device-level IsSyncDone value is NOT read as "finished".
+      3. Already active (temporary plan active, state file and restore task present): exit 0.
+         A second copy of this script on the same device is harmless.
+      4. Records the active power plan (GUID parsed from powercfg /getactivescheme, never from
+         localized text).
+      5. Creates the work folder C:\Program Files\PowerDeploy-EspKeepAwake (the native 64-bit
+         Program Files, where standard users cannot create folders) and locks it to SYSTEM and
+         Administrators BEFORE anything is written into it. SYSTEM runs the restore script
+         from this folder, so a folder other accounts could write to would let them run code as
+         SYSTEM. For the same reason the folder is only ever removed after the restore task is
+         confirmed gone. Whatever is at that path first: a link (junction or symbolic link) is deleted as
+         a link, never followed; a folder this script created earlier (strict ACL) is deleted; any
+         other folder is renamed aside untouched (deleting the contents of a folder other accounts
+         control, as SYSTEM, can be raced into deleting files elsewhere). The new folder is
+         created with the ACL in the same call and read back; anything else fails the run.
+         Then writes Restore-EspKeepAwake.ps1 and state.json and checks their ACLs.
+      6. Copies the recorded plan to a temporary plan "PowerDeploy ESP Keep-Awake" and sets, on AC
+         and battery: display off = never, console lock display off = never, sleep = never,
+         hibernate = never. The lid close action and critical battery action are not touched.
+         Activates the temporary plan and reads it back.
+      7. Registers the scheduled task \PowerDeploy\ESP Keep-Awake Restore (SYSTEM; at startup and
+         every 10 minutes) that runs the restore script.
+      Any failure in 5-7 undoes what this run did and exits 1 (Intune retries a failed platform
+      script).
+
+    The restore script (every 10 minutes and at startup) puts the original plan back and removes
+    itself, the temporary plan, the task and the work folder when any of these is true:
+      - account setup finished (a FirstSync\<user SID> subkey has IsSyncDone = 1);
+      - the configured number of hours (stamped; default 8) passed since a real user was first
+        seen signed in (OOBE's temporary defaultuser0 account does not count);
+      - the configured number of days (stamped; default 30) passed since keep-awake was applied
+        (pre-provisioned devices can wait on a shelf before the user first signs in).
+      - the temporary plan is no longer the active plan (changed by hand or by other software):
+        keep-awake has no effect any more, and the plan that is active is left alone.
+
+    Parameters (for an administrator running the script by hand; Intune passes none):
+      -Remove  Restore the original plan and clean up now.
+      -Force   Apply even when the device is not in Autopilot account setup (for testing).
+               Recorded as Forced in state.json: the restore task then ignores the "account setup
+               finished" record and ends keep-awake after the hours limit from the first signed-in
+               user (usually already signed in, so about that many hours), the days limit, a plan
+               change, or -Remove.
+
+    Run contexts:
+      - Intune Platform Script, as SYSTEM (the normal case).
+      - A local administrator, from an elevated Windows PowerShell 5.1 prompt:
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\<this file> [-Force | -Remove]
+
+    Intune settings (Devices > Scripts and remediations > Platform scripts):
+      - Run this script using the logged on credentials: No   (runs as SYSTEM)
+      - Enforce script signature check:                 No
+      - Run script in 64-bit PowerShell host:            Yes
+      - Assign to device groups (recommended), so it runs in the device setup phase.
+
+    Log: C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\PowerDeploy-EspKeepAwake.log when
+    that folder exists (collected by the ESP "Collect logs" button and by MDM diagnostics),
+    otherwise C:\Program Files\PowerDeploy-EspKeepAwake\Logs\PowerDeploy-EspKeepAwake.log (inside
+    the work folder, only once it is locked down). The restore script logs to the same file.
+
+    Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
+    1 = not elevated, or anything failed (whatever this run changed was undone).
+
+    This file is a TEMPLATE. Other_Tools\Generate_Install-Command.ps1 (function
+    EspKeepAwakePlatformScript) fills in the stamp regions. Run unstamped, it uses the default
+    limits. Windows PowerShell 5.1 is the target; this file is ASCII.
+
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$Remove,
+    [switch]$Force
+)
+
+# ---------------------------------------------------------------------------
+# Stamped values (replaced by the generator; the unstamped defaults are usable)
+# ---------------------------------------------------------------------------
+#__PD_STAMP_BEGIN__
+$PDStamped        = $false
+$PDDeployMode     = ''
+$PDSourceCommit   = ''
+$PDKeepAwakeHours = 8
+$PDMaxDays        = 30
+#__PD_STAMP_END__
+
+###############
+## Functions ##
+###############
+
+# Every fixed value, in one function so the restore script gets exactly the same values.
+function Initialize-PDEspConstants {
+    $programData = [Environment]::GetFolderPath('CommonApplicationData')
+    if ([string]::IsNullOrWhiteSpace($programData) -or ($programData -notmatch '^[A-Za-z]:\\')) { $programData = 'C:\ProgramData' }
+
+    # The work folder lives under the native (64-bit) Program Files, where standard users cannot
+    # create folders or files (C:\ProgramData lets any user create folders). ProgramW6432 is the
+    # native path even in a 32-bit host; then the known folder; then the system drive.
+    $programFiles = $env:ProgramW6432
+    if ([string]::IsNullOrWhiteSpace($programFiles) -or ($programFiles -notmatch '^[A-Za-z]:\\')) { $programFiles = [Environment]::GetFolderPath('ProgramFiles') }
+    if ([string]::IsNullOrWhiteSpace($programFiles) -or ($programFiles -notmatch '^[A-Za-z]:\\')) {
+        $systemDrive = $env:SystemDrive
+        if ([string]::IsNullOrWhiteSpace($systemDrive) -or ($systemDrive -notmatch '^[A-Za-z]:\z')) { $systemDrive = 'C:' }
+        $programFiles = "$systemDrive\Program Files"
+    }
+
+    $script:PDTempSchemeGuid    = '9d1f3c5e-7a2b-4e6d-8c0f-1b3a5d7e9f20'
+    $script:PDTempSchemeName    = 'PowerDeploy ESP Keep-Awake'
+    $script:PDTempSchemeDesc    = 'Temporary plan from PowerDeploy: keeps the device awake during Windows Autopilot account setup. Removed automatically.'
+    $script:PDBalancedGuid      = '381b4222-f694-41f0-9685-ff5bb260df2e'
+    $script:PDGuidPattern       = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    $script:PDWorkFolder        = Join-Path $programFiles 'PowerDeploy-EspKeepAwake'
+    $script:PDRestoreScriptName = 'Restore-EspKeepAwake.ps1'
+    $script:PDStateFileName     = 'state.json'
+    $script:PDTaskPath          = '\PowerDeploy\'
+    $script:PDTaskName          = 'ESP Keep-Awake Restore'
+    $script:PDPowerCfgPath      = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+    $script:PDPowerShellPath    = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script:PDImeLogFolder      = Join-Path $programData 'Microsoft\IntuneManagementExtension\Logs'
+    $script:PDLogFileName       = 'PowerDeploy-EspKeepAwake.log'
+    $script:PDLogMaxBytes       = 1048576
+    $script:PDSidSystem         = 'S-1-5-18'
+    $script:PDSidAdmins         = 'S-1-5-32-544'
+
+    # Power settings set to 0 (never) on AC and DC. GUIDs, not aliases (checked with powercfg /aliases
+    # and /aliasesh). VIDEOCONLOCK is a hidden setting that may be missing: a failure there is a warning.
+    $script:PDKeepAwakeSettings = @(
+        [pscustomobject]@{ Name = 'Display off';              Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'; Optional = $false }
+        [pscustomobject]@{ Name = 'Console lock display off'; Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '8ec4b3a5-6868-48c2-be75-4f3044be88a7'; Optional = $true }
+        [pscustomobject]@{ Name = 'Sleep';                    Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'; Optional = $false }
+        [pscustomobject]@{ Name = 'Hibernate';                Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '9d7815a6-7ee4-497e-8888-515a05f02364'; Optional = $false }
+    )
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+# The log goes to the Intune Management Extension log folder when it exists. Otherwise it goes
+# inside the work folder, and only once that folder is confirmed locked down: until then lines are
+# kept in memory (and shown on the console). A write into a folder other accounts control could be
+# redirected through a link to any file.
+function Initialize-PDLog {
+    $script:PDLogPending = New-Object System.Collections.Generic.List[string]
+    $script:PDLogRotated = $false
+    if (Test-Path -LiteralPath $script:PDImeLogFolder -PathType Container) {
+        $script:PDLogPath         = Join-Path $script:PDImeLogFolder $script:PDLogFileName
+        $script:PDLogInWorkFolder = $false
+        $script:PDLogTrusted      = $true
+    } else {
+        $script:PDLogPath         = Join-Path (Join-Path $script:PDWorkFolder 'Logs') $script:PDLogFileName
+        $script:PDLogInWorkFolder = $true
+        $script:PDLogTrusted      = $false
+    }
+}
+
+function Enable-PDWorkFolderLog {
+    if (-not $script:PDLogInWorkFolder) { return }
+    $script:PDLogTrusted = $true
+    if ($null -ne $script:PDLogPending) {
+        foreach ($line in @($script:PDLogPending)) { Write-PDLogFileLine -Line $line }
+        $script:PDLogPending.Clear()
+    }
+}
+
+function Disable-PDWorkFolderLog {
+    if ($script:PDLogInWorkFolder) { $script:PDLogTrusted = $false }
+}
+
+function Write-PDLogFileLine {
+    param([string]$Line)
+    try {
+        $dir = Split-Path -Parent $script:PDLogPath
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            # Never create the Intune log folder, and never re-create the work folder.
+            if (-not $script:PDLogInWorkFolder) { return }
+            if (-not (Test-Path -LiteralPath $script:PDWorkFolder -PathType Container)) { return }
+            [void][System.IO.Directory]::CreateDirectory($dir)
+        }
+        if (-not $script:PDLogRotated) {
+            $script:PDLogRotated = $true
+            $existing = New-Object System.IO.FileInfo -ArgumentList $script:PDLogPath
+            if ($existing.Exists -and ($existing.Length -gt $script:PDLogMaxBytes)) {
+                $old = [System.IO.Path]::ChangeExtension($script:PDLogPath, $null).TrimEnd('.') + '-1.log'
+                if (Test-Path -LiteralPath $old -PathType Leaf) { [System.IO.File]::Delete($old) }
+                [System.IO.File]::Move($script:PDLogPath, $old)
+            }
+        }
+        # Retry an atomic append so a transient AV/EDR file lock cannot throw.
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                [System.IO.File]::AppendAllText($script:PDLogPath, $Line + [Environment]::NewLine, [System.Text.Encoding]::Default)
+                break
+            } catch {
+                if ($attempt -eq 5) { break }
+                Start-Sleep -Milliseconds 40
+            }
+        }
+    } catch { }
+}
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [string]$Level = 'INFO'
+    )
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $logEntry = "[$timestamp] [$Level] $Message"
+
+    switch ($Level) {
+        'ERROR'   { Write-Host $logEntry -ForegroundColor Red }
+        'WARNING' { Write-Host $logEntry -ForegroundColor Yellow }
+        'SUCCESS' { Write-Host $logEntry -ForegroundColor Green }
+        default   { Write-Host $logEntry }
+    }
+
+    if (-not $script:PDLogTrusted) {
+        if ($null -ne $script:PDLogPending) { [void]$script:PDLogPending.Add($logEntry) }
+        return
+    }
+    Write-PDLogFileLine -Line $logEntry
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers (side-effect free)
+# ---------------------------------------------------------------------------
+
+function Test-PDIsElevated {
+    try {
+        return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-PDUtcNow {
+    return [DateTime]::UtcNow
+}
+
+function Test-PDGuid {
+    param([AllowNull()][object]$Value)
+    if ($Value -isnot [string]) { return $false }
+    return ($Value -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z')
+}
+
+function ConvertTo-PDInt64OrNull {
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $null }
+    if (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [uint32]) -or ($Value -is [int16]) -or ($Value -is [uint16]) -or ($Value -is [byte])) { return [int64]$Value }
+    if (($Value -is [string]) -and ($Value -match '^\s*-?\d{1,18}\s*\z')) { return [int64]$Value.Trim() }
+    return $null
+}
+
+function ConvertTo-PDIsoUtc {
+    param([Parameter(Mandatory = $true)][datetime]$Date)
+    return $Date.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Accepts the ISO 8601 UTC text this script writes, or a DateTime (PowerShell 7's ConvertFrom-Json
+# turns such text into a DateTime by itself). Anything else is $null.
+function ConvertTo-PDUtcDate {
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Local) { return $Value.ToUniversalTime() }
+        return [DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+    }
+    if ($Value -isnot [string]) { return $null }
+    $parsed = [DateTime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $formats = [string[]]@("yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'")
+    if ([DateTime]::TryParseExact($Value, $formats, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) { return $parsed }
+    return $null
+}
+
+# A real signed-in user: not empty, and not OOBE's temporary account (defaultuser0, defaultuser1...).
+function Test-PDRealUserName {
+    param([AllowNull()][string]$UserName)
+    if ([string]::IsNullOrWhiteSpace($UserName)) { return $false }
+    $leaf = @($UserName.Trim() -split '\\')[-1]
+    if ([string]::IsNullOrWhiteSpace($leaf)) { return $false }
+    return (-not ($leaf -match '^defaultuser\d*\z'))
+}
+
+# ---------------------------------------------------------------------------
+# Seams: the only places that read or change the device (tests replace these)
+# ---------------------------------------------------------------------------
+
+# Runs powercfg.exe by absolute path. Returns { ExitCode; Output }.
+function Invoke-PDPowerCfg {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
+    $output = @()
+    $code = 1
+    try {
+        $global:LASTEXITCODE = 1
+        $output = @(& $script:PDPowerCfgPath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+    } catch {
+        $output = @("powercfg could not be run ($($_.Exception.GetType().Name))")
+        $code = 1
+    }
+    if ($code -isnot [int]) { $code = 1 }
+    return [pscustomobject]@{ ExitCode = $code; Output = $output }
+}
+
+# Every Enrollments\<id>\FirstSync key: { EnrollmentId; IsSyncDone; SkipUserStatusPage; Users = { Sid; IsSyncDone } }.
+# 64-bit registry view explicitly. Values are $null when absent or not a number.
+function Get-PDFirstSyncInfo {
+    $result = @()
+    $base = $null
+    $enrollments = $null
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $enrollments = $base.OpenSubKey('SOFTWARE\Microsoft\Enrollments', $false)
+        if ($null -eq $enrollments) { return }
+        foreach ($id in $enrollments.GetSubKeyNames()) {
+            $firstSync = $null
+            try {
+                $firstSync = $enrollments.OpenSubKey("$id\FirstSync", $false)
+                if ($null -eq $firstSync) { continue }
+                $users = @()
+                foreach ($sub in $firstSync.GetSubKeyNames()) {
+                    if ($sub -notmatch '^S-1-\d+(-\d+)+\z') { continue }
+                    $userKey = $null
+                    try {
+                        $userKey = $firstSync.OpenSubKey($sub, $false)
+                        if ($null -eq $userKey) { continue }
+                        $users += [pscustomobject]@{ Sid = $sub; IsSyncDone = (ConvertTo-PDInt64OrNull $userKey.GetValue('IsSyncDone', $null)) }
+                    } finally {
+                        if ($userKey) { $userKey.Dispose() }
+                    }
+                }
+                $result += [pscustomobject]@{
+                    EnrollmentId       = $id
+                    IsSyncDone         = (ConvertTo-PDInt64OrNull $firstSync.GetValue('IsSyncDone', $null))
+                    SkipUserStatusPage = (ConvertTo-PDInt64OrNull $firstSync.GetValue('SkipUserStatusPage', $null))
+                    Users              = $users
+                }
+            } catch {
+                Write-Log "An enrollment record could not be read ($($_.Exception.GetType().Name)); skipped." 'WARNING'
+            } finally {
+                if ($firstSync) { $firstSync.Dispose() }
+            }
+        }
+    } catch {
+        Write-Log "The enrollment records could not be read ($($_.Exception.GetType().Name))." 'WARNING'
+    } finally {
+        if ($enrollments) { $enrollments.Dispose() }
+        if ($base) { $base.Dispose() }
+    }
+    return $result
+}
+
+function Get-PDInteractiveUserName {
+    try {
+        $computer = Get-CimInstance -ClassName Win32_ComputerSystem -OperationTimeoutSec 60 -ErrorAction Stop
+        return [string]$computer.UserName
+    } catch {
+        return ''
+    }
+}
+
+# True only for the error Get-ScheduledTask gives when the task does not exist (checked on Windows
+# PowerShell 5.1 and PowerShell 7: CimJobException, category ObjectNotFound, error id
+# "CmdletizationQuery_NotFound,Get-ScheduledTask"). Anything else is not proof that the task is gone.
+# Only trustworthy when elevated: Task Scheduler gives this same error for an existing task the caller
+# cannot read, so an unelevated caller would see "absent". Every entry point checks Test-PDIsElevated
+# first (administrators and SYSTEM can read this task); that check must stay in front of this one.
+function Test-PDTaskNotFoundError {
+    param([AllowNull()][object]$ErrorRecord)
+    if ($ErrorRecord -isnot [System.Management.Automation.ErrorRecord]) { return $false }
+    if ($ErrorRecord.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) { return $false }
+    return ([string]$ErrorRecord.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*')
+}
+
+# The restore task, tri-state: { State = Present | Absent | Unknown; Task }. Absent ONLY when Task
+# Scheduler says it does not exist; any other failure is Unknown, never "gone".
+function Get-PDRestoreTaskLookup {
+    try {
+        $task = Get-ScheduledTask -TaskPath $script:PDTaskPath -TaskName $script:PDTaskName -ErrorAction Stop
+        if ($null -eq $task) { return [pscustomobject]@{ State = 'Unknown'; Task = $null } }
+        return [pscustomobject]@{ State = 'Present'; Task = $task }
+    } catch {
+        if (Test-PDTaskNotFoundError -ErrorRecord $_) { return [pscustomobject]@{ State = 'Absent'; Task = $null } }
+        Write-Log "The restore task could not be looked up ($($_.Exception.GetType().Name)); treated as possibly present." 'WARNING'
+        return [pscustomobject]@{ State = 'Unknown'; Task = $null }
+    }
+}
+
+function Get-PDRestoreTaskState {
+    return [string](Get-PDRestoreTaskLookup).State
+}
+
+# The registered task object, or $null (absent or unknown). Only for reading its definition; never
+# use $null from here as proof that the task is gone (use Get-PDRestoreTaskState).
+function Get-PDRestoreTask {
+    $lookup = Get-PDRestoreTaskLookup
+    if ($lookup.State -eq 'Present') { return $lookup.Task }
+    return $null
+}
+
+function Register-PDRestoreTask {
+    param([Parameter(Mandatory = $true)][object]$Task)
+    try {
+        $null = Register-ScheduledTask -TaskPath $script:PDTaskPath -TaskName $script:PDTaskName -InputObject $Task -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Log "The restore task could not be registered ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        return $false
+    }
+}
+
+function Unregister-PDRestoreTask {
+    try {
+        Unregister-ScheduledTask -TaskPath $script:PDTaskPath -TaskName $script:PDTaskName -Confirm:$false -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Log "The restore task could not be removed ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        return $false
+    }
+}
+
+# Removes the restore task and CONFIRMS it is gone. $true only when the task is confirmed absent;
+# then, and only then, may the work folder (with the restore script SYSTEM runs) be removed.
+function Remove-PDRestoreTaskConfirmed {
+    $state = Get-PDRestoreTaskState
+    if ($state -eq 'Absent') { return $true }
+    if ($state -ne 'Present') {
+        Write-Log "The restore task could not be looked up, so it may still exist. The work folder is kept (SYSTEM + Administrators only); the next run retries." 'ERROR'
+        return $false
+    }
+    if (-not (Unregister-PDRestoreTask)) {
+        Write-Log "The work folder is kept (SYSTEM + Administrators only) while the restore task exists; the next run retries." 'ERROR'
+        return $false
+    }
+    if ((Get-PDRestoreTaskState) -ne 'Absent') {
+        Write-Log "The restore task is still there (or could not be checked) after it was removed. The work folder is kept (SYSTEM + Administrators only). If the task still exists, its next run retries; if it is gone, nothing runs from the folder, and running the script with -Remove (or applying it again) removes it." 'ERROR'
+        return $false
+    }
+    Write-Log "Removed the restore task."
+    return $true
+}
+
+# ---------------------------------------------------------------------------
+# Autopilot / ESP state
+# ---------------------------------------------------------------------------
+
+function Test-PDAccountSetupFinished {
+    param([AllowNull()][object[]]$FirstSync)
+    foreach ($entry in @($FirstSync)) {
+        if ($null -eq $entry) { continue }
+        foreach ($user in @($entry.Users)) {
+            if (($null -ne $user) -and ($user.IsSyncDone -eq 1)) { return $true }
+        }
+    }
+    return $false
+}
+
+# State: NotEsp | AccountSetupDone | AccountSetupSkipped | InProgress, with a log-ready reason.
+function Get-PDEspSetupState {
+    param([AllowNull()][object[]]$FirstSync)
+    $entries = @(@($FirstSync) | Where-Object { $null -ne $_ })
+    if ($entries.Count -eq 0) {
+        return [pscustomobject]@{ State = 'NotEsp'; Reason = 'No Enrollment Status Page record (Enrollments\<id>\FirstSync) exists: this is not an Autopilot / ESP enrollment.' }
+    }
+    if (Test-PDAccountSetupFinished -FirstSync $entries) {
+        return [pscustomobject]@{ State = 'AccountSetupDone'; Reason = 'Account setup has already finished (a FirstSync user record has IsSyncDone = 1).' }
+    }
+    foreach ($entry in $entries) {
+        if (($null -ne $entry.SkipUserStatusPage) -and ($entry.SkipUserStatusPage -ne 0)) {
+            return [pscustomobject]@{ State = 'AccountSetupSkipped'; Reason = 'The account setup page is not shown on this device or has already finished (SkipUserStatusPage is not 0).' }
+        }
+    }
+    return [pscustomobject]@{ State = 'InProgress'; Reason = "Autopilot account setup has not finished yet ($($entries.Count) ESP enrollment record(s), no finished user record)." }
+}
+
+# ---------------------------------------------------------------------------
+# Power plans
+# ---------------------------------------------------------------------------
+
+function Get-PDActiveSchemeGuid {
+    $r = Invoke-PDPowerCfg -Arguments @('/getactivescheme')
+    if ($r.ExitCode -ne 0) { return $null }
+    $found = [regex]::Match((@($r.Output) -join "`n"), $script:PDGuidPattern)
+    if (-not $found.Success) { return $null }
+    return $found.Value.ToLowerInvariant()
+}
+
+# Every plan GUID in powercfg /list, lower case. $null when powercfg fails.
+function Get-PDSchemeList {
+    $r = Invoke-PDPowerCfg -Arguments @('/list')
+    if ($r.ExitCode -ne 0) { return $null }
+    $guids = @()
+    foreach ($found in [regex]::Matches((@($r.Output) -join "`n"), $script:PDGuidPattern)) {
+        $guid = $found.Value.ToLowerInvariant()
+        if ($guids -notcontains $guid) { $guids += $guid }
+    }
+    return ,$guids
+}
+
+# The plan to go back to: the preferred one if it still exists, else Balanced, else any other plan.
+function Resolve-PDRestoreTarget {
+    param([AllowNull()][string]$PreferredGuid, [AllowNull()][object[]]$SchemeList)
+    $list = @(@($SchemeList) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
+    $temp = $script:PDTempSchemeGuid
+    if (-not [string]::IsNullOrWhiteSpace($PreferredGuid)) {
+        $preferred = $PreferredGuid.ToLowerInvariant()
+        if (($preferred -ne $temp) -and ($list -contains $preferred)) { return $preferred }
+    }
+    if ($list -contains $script:PDBalancedGuid) { return $script:PDBalancedGuid }
+    foreach ($guid in $list) { if ($guid -ne $temp) { return $guid } }
+    return $null
+}
+
+function Set-PDActiveSchemeVerified {
+    param([Parameter(Mandatory = $true)][string]$Guid)
+    $r = Invoke-PDPowerCfg -Arguments @('/setactive', $Guid)
+    if ($r.ExitCode -ne 0) {
+        Write-Log "powercfg /setactive $Guid failed (exit code $($r.ExitCode))." 'ERROR'
+        return $false
+    }
+    $now = Get-PDActiveSchemeGuid
+    if ($now -ne $Guid) {
+        Write-Log "After powercfg /setactive $Guid the active plan is '$now'." 'ERROR'
+        return $false
+    }
+    return $true
+}
+
+# Builds and activates the temporary plan from $OriginalGuid. $true only when it is active.
+function Set-PDKeepAwakeScheme {
+    param(
+        [Parameter(Mandatory = $true)][string]$OriginalGuid,
+        [Parameter(Mandatory = $true)][string]$ActiveGuid,
+        [AllowNull()][object[]]$SchemeList
+    )
+    $temp = $script:PDTempSchemeGuid
+
+    if (@($SchemeList) -contains $temp) {
+        if ($ActiveGuid -eq $temp) {
+            Write-Log "Switching to plan $OriginalGuid so the leftover temporary plan can be replaced."
+            if (-not (Set-PDActiveSchemeVerified -Guid $OriginalGuid)) { return $false }
+        }
+        $r = Invoke-PDPowerCfg -Arguments @('/delete', $temp)
+        if ($r.ExitCode -ne 0) {
+            Write-Log "The leftover temporary plan could not be deleted (powercfg /delete, exit code $($r.ExitCode))." 'ERROR'
+            return $false
+        }
+        Write-Log "Deleted a leftover temporary plan from an earlier run."
+    }
+
+    $r = Invoke-PDPowerCfg -Arguments @('/duplicatescheme', $OriginalGuid, $temp)
+    if ($r.ExitCode -ne 0) {
+        Write-Log "The plan $OriginalGuid could not be copied (powercfg /duplicatescheme, exit code $($r.ExitCode))." 'ERROR'
+        return $false
+    }
+    $after = Get-PDSchemeList
+    if (@($after) -notcontains $temp) {
+        Write-Log "The temporary plan is not listed after powercfg /duplicatescheme." 'ERROR'
+        return $false
+    }
+
+    $r = Invoke-PDPowerCfg -Arguments @('/changename', $temp, $script:PDTempSchemeName, $script:PDTempSchemeDesc)
+    if ($r.ExitCode -ne 0) {
+        Write-Log "The temporary plan could not be named (powercfg /changename, exit code $($r.ExitCode))." 'ERROR'
+        return $false
+    }
+    Write-Log "Created the temporary plan '$($script:PDTempSchemeName)' ($temp) from $OriginalGuid."
+
+    foreach ($setting in $script:PDKeepAwakeSettings) {
+        $settingOk = $true
+        foreach ($switch in @('/setacvalueindex', '/setdcvalueindex')) {
+            $power = 'AC'
+            if ($switch -eq '/setdcvalueindex') { $power = 'battery' }
+            $r = Invoke-PDPowerCfg -Arguments @($switch, $temp, $setting.Subgroup, $setting.Setting, '0')
+            if ($r.ExitCode -ne 0) {
+                if ($setting.Optional) {
+                    $settingOk = $false
+                    Write-Log "   $($setting.Name) ($power): could not be set (exit code $($r.ExitCode)); this setting is optional and may not exist on this device." 'WARNING'
+                    continue
+                }
+                Write-Log "   $($setting.Name) ($power): could not be set (powercfg $switch, exit code $($r.ExitCode))." 'ERROR'
+                return $false
+            }
+        }
+        if ($settingOk) { Write-Log "   $($setting.Name): never (AC and battery)" }
+    }
+
+    if (-not (Set-PDActiveSchemeVerified -Guid $temp)) { return $false }
+    Write-Log "The temporary plan is active." 'SUCCESS'
+    return $true
+}
+
+# ---------------------------------------------------------------------------
+# Work folder: no-follow removal and the SYSTEM + Administrators ACL
+# ---------------------------------------------------------------------------
+
+# The item at Path without following a link at that path ($null when nothing is there).
+function Get-PDFileSystemInfo {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $dir = New-Object System.IO.DirectoryInfo -ArgumentList $Path
+        if ($dir.Exists) { return $dir }
+        $file = New-Object System.IO.FileInfo -ArgumentList $Path
+        if ($file.Exists) { return $file }
+    } catch { }
+    return $null
+}
+
+# Deletes Path. A junction or symbolic link (at Path or anywhere inside it) is deleted as a link:
+# its target and the target's contents are never touched. Throws on failure.
+function Remove-PDPathNoFollow {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-PDFileSystemInfo -Path $Path
+    if ($null -eq $item) { return }
+    $isDirectory = (($item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0)
+    $isLink = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+
+    if ($isLink) {
+        if ($isDirectory) { [System.IO.Directory]::Delete($item.FullName, $false) } else { [System.IO.File]::Delete($item.FullName) }
+        return
+    }
+    if ($isDirectory) {
+        foreach ($child in @($item.GetFileSystemInfos())) { Remove-PDPathNoFollow -Path $child.FullName }
+        $item.Attributes = [System.IO.FileAttributes]::Directory
+        [System.IO.Directory]::Delete($item.FullName, $false)
+        return
+    }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $item.Attributes = [System.IO.FileAttributes]::Normal }
+    [System.IO.File]::Delete($item.FullName)
+}
+
+# Protected (no inheritance), SYSTEM and Administrators only, FullControl, applies to the folder,
+# subfolders and files. Owner Administrators. Built from SIDs, never names.
+function New-PDStrictDirectorySecurity {
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $script:PDSidAdmins))
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach ($sid in @($script:PDSidSystem, $script:PDSidAdmins)) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier $sid),
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inherit,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $security.AddAccessRule($rule)
+    }
+    return $security
+}
+
+# True only for exactly the ACL above: owner SYSTEM or Administrators, Allow FullControl for those
+# two SIDs and nothing else. -Directory also requires protection, explicit ACEs and
+# ContainerInherit + ObjectInherit. A file must carry the same two SIDs (inherited is fine).
+function Test-PDStrictFileSystemSecurity {
+    param([AllowNull()][object]$Security, [switch]$Directory)
+    if ($null -eq $Security) { return $false }
+    try {
+        $allowed = @($script:PDSidSystem, $script:PDSidAdmins)
+        $owner = $Security.GetOwner([System.Security.Principal.SecurityIdentifier])
+        if (($null -eq $owner) -or ($allowed -notcontains $owner.Value)) { return $false }
+        if ($Directory -and (-not $Security.AreAccessRulesProtected)) { return $false }
+
+        $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $hasSystem = $false
+        $hasAdmins = $false
+        $count = 0
+        foreach ($rule in $Security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            $count++
+            $sid = $rule.IdentityReference.Value
+            if ($allowed -cnotcontains $sid) { return $false }
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return $false }
+            if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { return $false }
+            if ($Directory) {
+                if ($rule.IsInherited) { return $false }
+                if ($rule.InheritanceFlags -ne $inherit) { return $false }
+                if ($rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { return $false }
+            }
+            if ($sid -ceq $script:PDSidSystem) { $hasSystem = $true }
+            if ($sid -ceq $script:PDSidAdmins) { $hasAdmins = $true }
+        }
+        return ($hasSystem -and $hasAdmins -and ($count -eq 2))
+    } catch {
+        return $false
+    }
+}
+
+function Get-PDPathSecurity {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        return (Get-Acl -LiteralPath $Path -ErrorAction Stop)
+    } catch {
+        return $null
+    }
+}
+
+function Test-PDWorkFolderSecure {
+    $item = Get-PDFileSystemInfo -Path $script:PDWorkFolder
+    if ($null -eq $item) { return $false }
+    if ($item -isnot [System.IO.DirectoryInfo]) { return $false }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    return (Test-PDStrictFileSystemSecurity -Security (Get-PDPathSecurity -Path $script:PDWorkFolder) -Directory)
+}
+
+# Removes whatever is at the work folder path, safely for SYSTEM:
+#   - a link (junction or symbolic link): the link itself is deleted, never its target;
+#   - a file: deleted (for a link or hard link, only that name goes);
+#   - a folder with the strict ACL (created by this script; nobody else can change what is inside):
+#     deleted with its contents, links inside deleted as links;
+#   - any other folder: renamed aside to a random name and NOT opened. Deleting the contents of a
+#     folder other accounts can change, as SYSTEM, is open to a race in which a subfolder is swapped
+#     for a link between the check and the delete, which would delete files elsewhere.
+# Refuses (throws) while the restore task is not confirmed absent: a task left pointing at a missing
+# folder would run whatever someone later puts at that path, as SYSTEM. Throws on failure.
+function Remove-PDWorkFolder {
+    $folder = $script:PDWorkFolder
+    $item = Get-PDFileSystemInfo -Path $folder
+    if ($null -eq $item) { return }
+    $taskState = Get-PDRestoreTaskState
+    if ($taskState -ne 'Absent') { throw "The work folder is not removed while the restore task is $($taskState.ToLowerInvariant())." }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($item -is [System.IO.DirectoryInfo]) { [System.IO.Directory]::Delete($folder, $false) } else { [System.IO.File]::Delete($folder) }
+        return
+    }
+    if ($item -isnot [System.IO.DirectoryInfo]) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $item.Attributes = [System.IO.FileAttributes]::Normal }
+        [System.IO.File]::Delete($folder)
+        return
+    }
+    if (Test-PDWorkFolderSecure) {
+        Remove-PDPathNoFollow -Path $folder
+        return
+    }
+    $aside = $folder + '.untrusted-' + [guid]::NewGuid().ToString('N')
+    [System.IO.Directory]::Move($folder, $aside)
+    Write-Log "$folder was not created by this script (its ACL is not SYSTEM + Administrators only). It was renamed to $aside; its contents were not opened or changed." 'WARNING'
+}
+
+function Test-PDWorkFileSecure {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-PDFileSystemInfo -Path $Path
+    if ($null -eq $item) { return $false }
+    if ($item -isnot [System.IO.FileInfo]) { return $false }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    return (Test-PDStrictFileSystemSecurity -Security (Get-PDPathSecurity -Path $Path))
+}
+
+# Creates the work folder with the strict ACL in the same call (no moment where it is open), then
+# checks that this run really created it: a folder or link another account slipped in at that
+# path is caught by the owner, link and empty checks. Applies the ACL again and reads it back.
+function Initialize-PDSecureWorkFolder {
+    $folder = $script:PDWorkFolder
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            $existing = Get-PDFileSystemInfo -Path $folder
+            if ($null -ne $existing) {
+                if (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    Write-Log "A link (junction or symbolic link) exists at $folder. Deleting the link itself; its target is not touched." 'WARNING'
+                } else {
+                    Write-Log "$folder already exists. Removing it before it is created again."
+                }
+                Remove-PDWorkFolder
+            }
+
+            $directory = New-Object System.IO.DirectoryInfo -ArgumentList $folder
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                [System.IO.FileSystemAclExtensions]::Create($directory, (New-PDStrictDirectorySecurity))
+            } else {
+                $directory.Create((New-PDStrictDirectorySecurity))
+            }
+
+            $created = Get-PDFileSystemInfo -Path $folder
+            if (($null -eq $created) -or ($created -isnot [System.IO.DirectoryInfo])) { throw "the folder is missing after it was created" }
+            if (($created.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { Write-Log "A link replaced the folder while it was being created." 'WARNING'; continue }
+            if (@($created.GetFileSystemInfos()).Count -ne 0) { Write-Log "The new folder is not empty: another process created it first." 'WARNING'; continue }
+            $owner = $null
+            $current = Get-PDPathSecurity -Path $folder
+            if ($current) { $owner = $current.GetOwner([System.Security.Principal.SecurityIdentifier]) }
+            if (($null -eq $owner) -or (@($script:PDSidSystem, $script:PDSidAdmins) -notcontains $owner.Value)) { Write-Log "The new folder is owned by another account: another process created it first." 'WARNING'; continue }
+
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                [System.IO.FileSystemAclExtensions]::SetAccessControl($created, (New-PDStrictDirectorySecurity))
+            } else {
+                $created.SetAccessControl((New-PDStrictDirectorySecurity))
+            }
+
+            if (-not (Test-PDWorkFolderSecure)) {
+                Write-Log "The folder ACL is not exactly SYSTEM + Administrators after it was set." 'ERROR'
+                return $false
+            }
+            Write-Log "Work folder created and locked to SYSTEM + Administrators: $folder"
+            return $true
+        } catch {
+            Write-Log "The work folder could not be prepared ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        }
+    }
+    return $false
+}
+
+# ---------------------------------------------------------------------------
+# state.json
+# ---------------------------------------------------------------------------
+
+function Get-PDStatePath {
+    return (Join-Path $script:PDWorkFolder $script:PDStateFileName)
+}
+
+# Validates a state object; $null when anything is wrong.
+function ConvertTo-PDEspState {
+    param([AllowNull()][object]$Object)
+    if ($null -eq $Object) { return $null }
+    try {
+        $original = ([string]$Object.OriginalSchemeGuid).ToLowerInvariant()
+        $temp = ([string]$Object.TempSchemeGuid).ToLowerInvariant()
+        if (-not (Test-PDGuid $original)) { return $null }
+        if ($temp -cne $script:PDTempSchemeGuid) { return $null }
+        if ($original -eq $temp) { return $null }
+
+        $applied = ConvertTo-PDUtcDate $Object.AppliedUtc
+        if ($null -eq $applied) { return $null }
+        $seen = $null
+        if ($null -ne $Object.FirstUserSeenUtc) {
+            $seen = ConvertTo-PDUtcDate $Object.FirstUserSeenUtc
+            if ($null -eq $seen) { return $null }
+        }
+
+        $hours = ConvertTo-PDInt64OrNull $Object.KeepAwakeHours
+        $days = ConvertTo-PDInt64OrNull $Object.MaxDays
+        if (($null -eq $hours) -or ($hours -lt 1) -or ($hours -gt 168)) { return $null }
+        if (($null -eq $days) -or ($days -lt 1) -or ($days -gt 365)) { return $null }
+
+        $mode = [string]$Object.DeployMode
+        if ($mode -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,63}\z') { $mode = 'unknown' }
+        $commit = [string]$Object.SourceCommit
+        if ($commit -cnotmatch '^[A-Za-z0-9._-]{1,80}\z') { $commit = 'unknown' }
+
+        # Missing (state written before this field existed) = $false. Present: must be a real boolean.
+        $forced = $false
+        if ($null -ne $Object.Forced) {
+            if ($Object.Forced -isnot [bool]) { return $null }
+            $forced = [bool]$Object.Forced
+        }
+
+        return [pscustomobject]@{
+            OriginalSchemeGuid = $original
+            TempSchemeGuid     = $temp
+            AppliedUtc         = $applied
+            FirstUserSeenUtc   = $seen
+            KeepAwakeHours     = [int]$hours
+            MaxDays            = [int]$days
+            DeployMode         = $mode
+            SourceCommit       = $commit
+            Forced             = $forced
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Read-PDEspState {
+    $path = Get-PDStatePath
+    $item = Get-PDFileSystemInfo -Path $path
+    if (($null -eq $item) -or ($item -isnot [System.IO.FileInfo])) { return $null }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+    try {
+        $raw = [System.IO.File]::ReadAllText($path)
+        $object = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    return (ConvertTo-PDEspState -Object $object)
+}
+
+function Write-PDEspState {
+    param([Parameter(Mandatory = $true)][object]$State)
+    try {
+        if (-not (Test-Path -LiteralPath $script:PDWorkFolder -PathType Container)) { return $false }
+        $seen = $null
+        if ($null -ne $State.FirstUserSeenUtc) { $seen = ConvertTo-PDIsoUtc -Date $State.FirstUserSeenUtc }
+        $ordered = [ordered]@{
+            OriginalSchemeGuid = [string]$State.OriginalSchemeGuid
+            TempSchemeGuid     = [string]$State.TempSchemeGuid
+            AppliedUtc         = (ConvertTo-PDIsoUtc -Date $State.AppliedUtc)
+            FirstUserSeenUtc   = $seen
+            KeepAwakeHours     = [int]$State.KeepAwakeHours
+            MaxDays            = [int]$State.MaxDays
+            DeployMode         = [string]$State.DeployMode
+            SourceCommit       = [string]$State.SourceCommit
+            Forced             = [bool]$State.Forced
+        }
+        $json = $ordered | ConvertTo-Json
+        [System.IO.File]::WriteAllText((Get-PDStatePath), $json, (New-Object System.Text.UTF8Encoding($false)))
+        return $true
+    } catch {
+        Write-Log "state.json could not be written ($($_.Exception.GetType().Name))." 'ERROR'
+        return $false
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Restore (shared by the restore script, -Remove and rollback)
+# ---------------------------------------------------------------------------
+
+# Nothing of keep-awake is left: no temporary plan, the task CONFIRMED absent, no work folder.
+function Test-PDDeviceClean {
+    $list = Get-PDSchemeList
+    if ($null -eq $list) { return $false }
+    if (@($list) -contains $script:PDTempSchemeGuid) { return $false }
+    if ((Get-PDRestoreTaskState) -ne 'Absent') { return $false }
+    if ($null -ne (Get-PDFileSystemInfo -Path $script:PDWorkFolder)) { return $false }
+    return $true
+}
+
+# Without a usable state.json: temporary plan active -> Balanced (or another plan); delete the
+# temporary plan; remove the task and the work folder. Returns 0 when the device ends clean.
+function Invoke-PDEspBestEffortCleanup {
+    $temp = $script:PDTempSchemeGuid
+    $active = Get-PDActiveSchemeGuid
+    $list = Get-PDSchemeList
+
+    if ($active -eq $temp) {
+        $target = Resolve-PDRestoreTarget -PreferredGuid $script:PDBalancedGuid -SchemeList $list
+        if ($target -and (Set-PDActiveSchemeVerified -Guid $target)) {
+            Write-Log "The temporary plan was active; switched to $target."
+            $active = $target
+        } else {
+            Write-Log "The temporary plan is active and no other plan could be activated." 'ERROR'
+        }
+    }
+    if ((@($list) -contains $temp) -and ($active -ne $temp)) {
+        $r = Invoke-PDPowerCfg -Arguments @('/delete', $temp)
+        if ($r.ExitCode -eq 0) { Write-Log "Deleted the temporary plan." } else { Write-Log "The temporary plan could not be deleted (exit code $($r.ExitCode))." 'ERROR' }
+    }
+    # The folder goes only once the task is confirmed gone; otherwise it stays (strict ACL) and the
+    # task, if it still exists, retries this cleanup.
+    if (Remove-PDRestoreTaskConfirmed) {
+        Disable-PDWorkFolderLog
+        try {
+            if ($null -ne (Get-PDFileSystemInfo -Path $script:PDWorkFolder)) {
+                Remove-PDWorkFolder
+                Write-Log "Removed the work folder."
+            }
+        } catch {
+            Write-Log "The work folder could not be removed ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        }
+    }
+
+    if (Test-PDDeviceClean) { return 0 }
+    return 1
+}
+
+# After the plan is back: delete the temporary plan, then the task (confirmed gone), then the work
+# folder with state.json in it. Stops at the first failure with everything after it kept, so the
+# task (still registered, state.json still valid) retries on its next run.
+function Remove-PDEspArtifacts {
+    $temp = $script:PDTempSchemeGuid
+    $list = Get-PDSchemeList
+    if ($null -eq $list) {
+        Write-Log "The plan list could not be read (powercfg /list). Everything is kept; the next run retries." 'ERROR'
+        return 1
+    }
+    if (@($list) -contains $temp) {
+        $r = Invoke-PDPowerCfg -Arguments @('/delete', $temp)
+        if ($r.ExitCode -ne 0) {
+            Write-Log "The temporary plan could not be deleted (exit code $($r.ExitCode)). The task is kept; the next run retries." 'ERROR'
+            return 1
+        }
+        Write-Log "Deleted the temporary plan."
+    }
+
+    # Task first (state.json and the folder stay until it is confirmed gone).
+    if (-not (Remove-PDRestoreTaskConfirmed)) { return 1 }
+
+    Write-Log "Removing the work folder (state.json and the restore script with it)."
+    Disable-PDWorkFolderLog
+    try {
+        Remove-PDWorkFolder
+    } catch {
+        Write-Log "The work folder could not be removed ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        return 1
+    }
+    Write-Log "Keep-awake removed: power plan restored, temporary plan, task and work folder deleted." 'SUCCESS'
+    return 0
+}
+
+# Puts the recorded plan back (unless someone changed the active plan by hand), then cleans up.
+function Restore-PDEspPowerPlan {
+    param([Parameter(Mandatory = $true)][object]$State)
+    $temp = $script:PDTempSchemeGuid
+    $active = Get-PDActiveSchemeGuid
+    if (-not $active) {
+        Write-Log "The active plan could not be read (powercfg /getactivescheme). Everything is kept; the next run retries." 'ERROR'
+        return 1
+    }
+    if ($active -ne $temp) {
+        Write-Log "The active plan ($active) is not the temporary plan: it was changed since keep-awake was applied, and is left as it is."
+    } else {
+        $list = Get-PDSchemeList
+        $target = Resolve-PDRestoreTarget -PreferredGuid $State.OriginalSchemeGuid -SchemeList $list
+        if (-not $target) {
+            Write-Log "No plan to restore was found (powercfg /list). Everything is kept; the next run retries." 'ERROR'
+            return 1
+        }
+        if ($target -ne $State.OriginalSchemeGuid) {
+            Write-Log "The original plan $($State.OriginalSchemeGuid) no longer exists; restoring $target instead." 'WARNING'
+        }
+        if (-not (Set-PDActiveSchemeVerified -Guid $target)) {
+            Write-Log "The plan could not be restored. Everything is kept; the next run retries." 'ERROR'
+            return 1
+        }
+        Write-Log "Restored the power plan $target." 'SUCCESS'
+    }
+    return (Remove-PDEspArtifacts)
+}
+
+# One restore check. -Force restores now. Returns the exit code.
+function Invoke-PDEspRestore {
+    param([switch]$Force)
+
+    if (-not (Test-PDWorkFolderSecure)) {
+        Write-Log "The work folder is missing or its ACL is not SYSTEM + Administrators only; state.json is not trusted. Cleaning up without it." 'WARNING'
+        return (Invoke-PDEspBestEffortCleanup)
+    }
+    $state = Read-PDEspState
+    if ($null -eq $state) {
+        Write-Log "state.json is missing or not valid. Cleaning up without it." 'WARNING'
+        return (Invoke-PDEspBestEffortCleanup)
+    }
+
+    $now = Get-PDUtcNow
+    $reason = $null
+    if ($Force) { $reason = 'restore requested (-Force)' }
+
+    # Not the temporary plan any more (changed by hand or by other software, or an earlier run
+    # restored it and a cleanup step failed): keep-awake has no effect, so finish the cleanup.
+    if (-not $reason) {
+        $activeNow = Get-PDActiveSchemeGuid
+        if ($activeNow -and ($activeNow -ne $script:PDTempSchemeGuid)) { $reason = 'the temporary plan is no longer the active plan' }
+    }
+
+    # Forced (applied with -Force on a device that was not in account setup, for testing): such a
+    # device has usually finished account setup long ago, so that record is ignored. Only -Force, a
+    # plan change, the hours limit after the first user is seen, or the days limit end it.
+    if ($state.Forced) {
+        Write-Log "Forced mode (applied with -Force outside Autopilot account setup): the account setup record is ignored; keep-awake ends $($state.KeepAwakeHours) hour(s) after the first signed-in user is seen, after $($state.MaxDays) day(s), or with -Remove."
+    } elseif (-not $reason) {
+        if (Test-PDAccountSetupFinished -FirstSync @(Get-PDFirstSyncInfo)) { $reason = 'account setup finished' }
+    }
+
+    $userText = 'no signed-in user'
+    if (-not $reason) {
+        $userName = Get-PDInteractiveUserName
+        if (Test-PDRealUserName -UserName $userName) {
+            $userText = 'a user is signed in'
+            if ($null -eq $state.FirstUserSeenUtc) {
+                $state.FirstUserSeenUtc = $now
+                if (Write-PDEspState -State $state) {
+                    Write-Log "First signed-in user seen. Keep-awake ends at the latest $($state.KeepAwakeHours) hour(s) from now ($(ConvertTo-PDIsoUtc -Date $now.AddHours($state.KeepAwakeHours)))."
+                } else {
+                    Write-Log "First signed-in user seen, but state.json could not be updated; the next run tries again." 'WARNING'
+                }
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($userName)) {
+            $userText = "only the temporary OOBE account is signed in"
+        }
+        if (($null -ne $state.FirstUserSeenUtc) -and ($now -gt $state.FirstUserSeenUtc.AddHours($state.KeepAwakeHours))) {
+            $reason = "time limit after sign-in reached ($($state.KeepAwakeHours) hour(s))"
+        }
+    }
+
+    if ((-not $reason) -and ($now -gt $state.AppliedUtc.AddDays($state.MaxDays))) {
+        $reason = "absolute limit reached ($($state.MaxDays) day(s) since keep-awake was applied)"
+    }
+
+    if (-not $reason) {
+        $seenText = 'not yet'
+        if ($null -ne $state.FirstUserSeenUtc) { $seenText = ConvertTo-PDIsoUtc -Date $state.FirstUserSeenUtc }
+        $setupText = 'account setup has not finished'
+        if ($state.Forced) { $setupText = 'forced mode' }
+        Write-Log "Keeping the device awake: $setupText; $userText; first user seen: $seenText; applied: $(ConvertTo-PDIsoUtc -Date $state.AppliedUtc). Nothing changed."
+        return 0
+    }
+
+    Write-Log "Restoring: $reason."
+    return (Restore-PDEspPowerPlan -State $state)
+}
+
+# Entry point of Restore-EspKeepAwake.ps1.
+function Invoke-PDEspRestoreRun {
+    param([switch]$Force)
+    if (Test-PDWorkFolderSecure) { Enable-PDWorkFolderLog }
+    Write-Log "===== ESP keep-awake restore check | START ====="
+    if (-not (Test-PDIsElevated)) {
+        Write-Log "Administrator rights (or SYSTEM) are required. Nothing was changed." 'ERROR'
+        return 1
+    }
+    $code = Invoke-PDEspRestore -Force:$Force
+    Write-Log "===== ESP keep-awake restore check | END | exit code $code ====="
+    return $code
+}
+
+# ---------------------------------------------------------------------------
+# Restore script and scheduled task
+# ---------------------------------------------------------------------------
+
+# The functions copied into Restore-EspKeepAwake.ps1. They are this file's own functions, so the
+# platform script and the restore script share one source.
+function Get-PDRestoreFunctionNames {
+    return @(
+        'Initialize-PDEspConstants', 'Initialize-PDLog', 'Enable-PDWorkFolderLog', 'Disable-PDWorkFolderLog',
+        'Write-PDLogFileLine', 'Write-Log', 'Test-PDIsElevated', 'Get-PDUtcNow', 'Test-PDGuid',
+        'ConvertTo-PDInt64OrNull', 'ConvertTo-PDIsoUtc', 'ConvertTo-PDUtcDate', 'Test-PDRealUserName',
+        'Invoke-PDPowerCfg', 'Get-PDFirstSyncInfo', 'Get-PDInteractiveUserName', 'Test-PDTaskNotFoundError',
+        'Get-PDRestoreTaskLookup', 'Get-PDRestoreTaskState', 'Get-PDRestoreTask', 'Unregister-PDRestoreTask',
+        'Remove-PDRestoreTaskConfirmed', 'Test-PDAccountSetupFinished', 'Get-PDActiveSchemeGuid',
+        'Get-PDSchemeList', 'Resolve-PDRestoreTarget', 'Set-PDActiveSchemeVerified',
+        'Get-PDFileSystemInfo', 'Remove-PDPathNoFollow', 'Test-PDStrictFileSystemSecurity',
+        'Get-PDPathSecurity', 'Test-PDWorkFolderSecure', 'Remove-PDWorkFolder', 'Get-PDStatePath', 'ConvertTo-PDEspState',
+        'Read-PDEspState', 'Write-PDEspState', 'Test-PDDeviceClean', 'Invoke-PDEspBestEffortCleanup',
+        'Remove-PDEspArtifacts', 'Restore-PDEspPowerPlan', 'Invoke-PDEspRestore', 'Invoke-PDEspRestoreRun'
+    )
+}
+
+function Get-PDRestoreScriptText {
+    $nl = "`r`n"
+    $lines = @(
+        '# Restore-EspKeepAwake.ps1 - written by the PowerDeploy ESP keep-awake Intune Platform Script.'
+        '# Run every 10 minutes and at startup by the scheduled task \PowerDeploy\ESP Keep-Awake Restore (SYSTEM).'
+        '# Puts the original power plan back after Autopilot account setup, then removes itself. Do not edit.'
+        '# -Force restores now.'
+        ''
+        'param([switch]$Force)'
+        ''
+        'Set-StrictMode -Off'
+        '$ErrorActionPreference = ''Continue'''
+        ''
+    )
+    foreach ($name in (Get-PDRestoreFunctionNames)) {
+        $command = Get-Command -Name $name -CommandType Function -ErrorAction Stop
+        $lines += ("function $name {" + $command.ScriptBlock.ToString() + "}")
+        $lines += ''
+    }
+    $lines += 'Initialize-PDEspConstants'
+    $lines += 'Initialize-PDLog'
+    $lines += '$PDRestoreExitCode = Invoke-PDEspRestoreRun -Force:$Force'
+    $lines += 'exit $PDRestoreExitCode'
+    $text = ($lines -join $nl) + $nl
+    # One line-ending style whatever the source used.
+    return ($text -replace "`r?`n", $nl)
+}
+
+function Get-PDRestoreTaskArguments {
+    $scriptPath = Join-Path $script:PDWorkFolder $script:PDRestoreScriptName
+    return ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptPath + '"')
+}
+
+# The task definition (not registered). The repeating trigger has NO RepetitionDuration: on
+# Windows 10/11 that is "indefinitely". [TimeSpan]::MaxValue would become P99999999DT23H59M59S,
+# which Register-ScheduledTask rejects on some builds, so it is never used.
+function New-PDRestoreTaskDefinition {
+    param([datetime]$StartAt = (Get-Date).AddMinutes(1))
+    $action = New-ScheduledTaskAction -Execute $script:PDPowerShellPath -Argument (Get-PDRestoreTaskArguments)
+    $atStartup = New-ScheduledTaskTrigger -AtStartup
+    $repeating = New-ScheduledTaskTrigger -Once -At $StartAt -RepetitionInterval (New-TimeSpan -Minutes 10)
+    if (-not [string]::IsNullOrEmpty([string]$repeating.Repetition.Duration)) { $repeating.Repetition.Duration = $null }
+    if (([string]$repeating.Repetition.Interval -cne 'PT10M') -or (-not [string]::IsNullOrEmpty([string]$repeating.Repetition.Duration))) {
+        throw "The repeating trigger could not be built as every 10 minutes with no end."
+    }
+    $principal = New-ScheduledTaskPrincipal -UserId $script:PDSidSystem -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+    return (New-ScheduledTask -Action $action -Principal $principal -Trigger @($atStartup, $repeating) -Settings $settings -Description 'PowerDeploy: puts the original power plan back after Windows Autopilot account setup, then removes itself.')
+}
+
+# The task (built or registered) runs the restore script as SYSTEM at startup and every 10 minutes.
+function Test-PDRestoreTaskShape {
+    param([AllowNull()][object]$Task)
+    if ($null -eq $Task) { return $false }
+    $actions = @($Task.Actions)
+    if ($actions.Count -ne 1) { return $false }
+    if ([string]$actions[0].Execute -ne $script:PDPowerShellPath) { return $false }
+    if ([string]$actions[0].Arguments -cne (Get-PDRestoreTaskArguments)) { return $false }
+
+    $hasStartup = $false
+    $hasRepeat = $false
+    foreach ($trigger in @($Task.Triggers)) {
+        $class = [string]$trigger.CimClass.CimClassName
+        if ($class -eq 'MSFT_TaskBootTrigger') { $hasStartup = $true }
+        if (($class -eq 'MSFT_TaskTimeTrigger') -and ([string]$trigger.Repetition.Interval -ceq 'PT10M') -and [string]::IsNullOrEmpty([string]$trigger.Repetition.Duration)) { $hasRepeat = $true }
+    }
+    if (-not ($hasStartup -and $hasRepeat)) { return $false }
+
+    $userId = [string]$Task.Principal.UserId
+    if (@('SYSTEM', 'S-1-5-18', 'NT AUTHORITY\SYSTEM') -notcontains $userId) { return $false }
+    if ([string]$Task.Principal.RunLevel -ne 'Highest') { return $false }
+    return $true
+}
+
+# ---------------------------------------------------------------------------
+# Apply, remove, rollback
+# ---------------------------------------------------------------------------
+
+# Undoes this run: original plan active again, temporary plan deleted, task removed, folder removed.
+function Undo-PDEspApply {
+    param([AllowNull()][string]$OriginalGuid)
+    Write-Log "Undoing the changes made by this run." 'WARNING'
+    $temp = $script:PDTempSchemeGuid
+    $active = Get-PDActiveSchemeGuid
+    $list = Get-PDSchemeList
+    if ($active -eq $temp) {
+        $target = Resolve-PDRestoreTarget -PreferredGuid $OriginalGuid -SchemeList $list
+        if ($target -and (Set-PDActiveSchemeVerified -Guid $target)) {
+            Write-Log "   Plan $target is active again."
+            $active = $target
+        } else {
+            Write-Log "   The original plan could not be activated again." 'ERROR'
+        }
+    }
+    if ((@($list) -contains $temp) -and ($active -ne $temp)) {
+        $r = Invoke-PDPowerCfg -Arguments @('/delete', $temp)
+        if ($r.ExitCode -eq 0) { Write-Log "   Deleted the temporary plan." } else { Write-Log "   The temporary plan could not be deleted (exit code $($r.ExitCode))." 'ERROR' }
+    }
+    # The folder (restore script and state.json) stays unless the task is confirmed gone: a task
+    # that survives the undo can then still run the restore script and finish the job.
+    if (Remove-PDRestoreTaskConfirmed) {
+        Disable-PDWorkFolderLog
+        try {
+            if ($null -ne (Get-PDFileSystemInfo -Path $script:PDWorkFolder)) {
+                Remove-PDWorkFolder
+                Write-Log "   Removed the work folder."
+            }
+        } catch {
+            Write-Log "   The work folder could not be removed ($($_.Exception.GetType().Name)): $($_.Exception.Message)" 'ERROR'
+        }
+    }
+}
+
+function Invoke-PDEspApply {
+    param([switch]$Force)
+
+    $temp = $script:PDTempSchemeGuid
+
+    Write-Log "---------------------------------"
+    Write-Log "STEP 1: Autopilot account setup check"
+    Write-Log "---------------------------------"
+    $setup = Get-PDEspSetupState -FirstSync @(Get-PDFirstSyncInfo)
+    $forced = $false
+    if ($Force) {
+        if ($setup.State -eq 'InProgress') {
+            Write-Log "-Force: not needed, the device is in Autopilot account setup. $($setup.Reason)"
+        } else {
+            $forced = $true
+            Write-Log "-Force: applying although the device is not in Autopilot account setup ($($setup.Reason)). FORCED MODE: the account setup record is ignored; keep-awake ends $($script:PDKeepAwakeHours) hour(s) after the first signed-in user is seen, after $($script:PDMaxDays) day(s), or with -Remove." 'WARNING'
+        }
+    } else {
+        if ($setup.State -ne 'InProgress') {
+            Write-Log "$($setup.Reason) Nothing was changed." 'SUCCESS'
+            return 0
+        }
+        Write-Log $setup.Reason
+    }
+
+    Write-Log "---------------------------------"
+    Write-Log "STEP 2: Current power plan"
+    Write-Log "---------------------------------"
+    $active = Get-PDActiveSchemeGuid
+    if (-not $active) {
+        Write-Log "The active plan could not be read (powercfg /getactivescheme). Nothing was changed." 'ERROR'
+        return 1
+    }
+    Write-Log "Active plan: $active"
+
+    $taskState = Get-PDRestoreTaskState
+    if (($active -eq $temp) -and ($null -ne (Get-PDFileSystemInfo -Path (Get-PDStatePath))) -and ($taskState -eq 'Present')) {
+        Write-Log "Keep-awake is already active on this device (temporary plan active, state file and restore task present). Nothing was changed." 'SUCCESS'
+        return 0
+    }
+
+    # The work folder is rebuilt below, and it is never removed while a restore task may exist.
+    if ($taskState -eq 'Unknown') {
+        Write-Log "The restore task could not be looked up. Nothing was changed; the next run retries." 'ERROR'
+        return 1
+    }
+    if ($taskState -eq 'Present') {
+        Write-Log "A restore task from an earlier run exists; removing it before the work folder is rebuilt."
+        if (-not (Remove-PDRestoreTaskConfirmed)) {
+            Write-Log "Nothing else was changed." 'ERROR'
+            return 1
+        }
+    }
+
+    $list = Get-PDSchemeList
+    if ($null -eq $list) {
+        Write-Log "The plan list could not be read (powercfg /list). Nothing was changed." 'ERROR'
+        return 1
+    }
+
+    if ($active -eq $temp) {
+        $preferred = $null
+        if (Test-PDWorkFolderSecure) {
+            $previous = Read-PDEspState
+            if ($null -ne $previous) { $preferred = $previous.OriginalSchemeGuid }
+        }
+        $original = Resolve-PDRestoreTarget -PreferredGuid $preferred -SchemeList $list
+        if (-not $original) {
+            Write-Log "The temporary plan is active and no other plan exists to restore later. Nothing was changed." 'ERROR'
+            return 1
+        }
+        Write-Log "The temporary plan is already active from an earlier, incomplete run. Plan to restore later: $original" 'WARNING'
+    } else {
+        $original = $active
+    }
+
+    $state = [pscustomobject]@{
+        OriginalSchemeGuid = $original
+        TempSchemeGuid     = $temp
+        AppliedUtc         = (Get-PDUtcNow)
+        FirstUserSeenUtc   = $null
+        KeepAwakeHours     = [int]$script:PDKeepAwakeHours
+        MaxDays            = [int]$script:PDMaxDays
+        DeployMode         = $script:PDDeployModeSafe
+        SourceCommit       = $script:PDSourceCommitSafe
+        Forced             = $forced
+    }
+
+    try {
+        Write-Log "---------------------------------"
+        Write-Log "STEP 3: Work folder (SYSTEM + Administrators only), restore script, state.json"
+        Write-Log "---------------------------------"
+        if (-not (Initialize-PDSecureWorkFolder)) { throw "The work folder could not be created and locked to SYSTEM + Administrators." }
+        Enable-PDWorkFolderLog
+
+        $restoreText = Get-PDRestoreScriptText
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($restoreText, [ref]$null, [ref]$parseErrors)
+        if (@($parseErrors).Count -gt 0) { throw "The restore script text does not parse ($(@($parseErrors).Count) error(s))." }
+        $restorePath = Join-Path $script:PDWorkFolder $script:PDRestoreScriptName
+        [System.IO.File]::WriteAllText($restorePath, $restoreText, (New-Object System.Text.UTF8Encoding($true)))
+        if (-not (Write-PDEspState -State $state)) { throw "state.json could not be written." }
+        foreach ($file in @($restorePath, (Get-PDStatePath))) {
+            if (-not (Test-PDWorkFileSecure -Path $file)) { throw "$file does not carry the SYSTEM + Administrators ACL only." }
+        }
+        Write-Log "Wrote $($script:PDRestoreScriptName) and $($script:PDStateFileName) (ACL checked)."
+
+        Write-Log "---------------------------------"
+        Write-Log "STEP 4: Temporary power plan"
+        Write-Log "---------------------------------"
+        if (-not (Set-PDKeepAwakeScheme -OriginalGuid $original -ActiveGuid $active -SchemeList $list)) { throw "The temporary plan could not be set up." }
+
+        Write-Log "---------------------------------"
+        Write-Log "STEP 5: Restore task"
+        Write-Log "---------------------------------"
+        $definition = New-PDRestoreTaskDefinition -StartAt ((Get-Date).AddMinutes(1))
+        if (-not (Register-PDRestoreTask -Task $definition)) { throw "The restore task could not be registered." }
+        if (-not (Test-PDRestoreTaskShape -Task (Get-PDRestoreTask))) { throw "The registered restore task is missing or not as expected." }
+        Write-Log "Registered the task $($script:PDTaskPath)$($script:PDTaskName) (SYSTEM; at startup and every 10 minutes)."
+    } catch {
+        Write-Log "Keep-awake could not be applied: $($_.Exception.Message)" 'ERROR'
+        Undo-PDEspApply -OriginalGuid $original
+        Write-Log "SCRIPT END | Not applied; the changes of this run were undone." 'ERROR'
+        return 1
+    }
+
+    Write-Log "Keep-awake applied. Display, sleep and hibernate timeouts are off (AC and battery) until account setup finishes, $($state.KeepAwakeHours) hour(s) after the first user sign-in, or $($state.MaxDays) day(s) at most; then plan $original is restored." 'SUCCESS'
+    return 0
+}
+
+function Invoke-PDEspRemove {
+    Write-Log "-Remove: restoring the original plan and cleaning up now."
+    $restorePath = Join-Path $script:PDWorkFolder $script:PDRestoreScriptName
+    if ((Test-PDWorkFolderSecure) -and ($null -ne (Get-PDFileSystemInfo -Path $restorePath))) {
+        Enable-PDWorkFolderLog
+        $null = Invoke-PDEspRestore -Force
+    } else {
+        Write-Log "No correctly secured keep-awake folder with a restore script was found. Cleaning up without it."
+        $null = Invoke-PDEspBestEffortCleanup
+    }
+    if (Test-PDDeviceClean) {
+        Write-Log "SCRIPT END | Clean: no temporary plan, restore task or work folder is left." 'SUCCESS'
+        return 0
+    }
+    Write-Log "SCRIPT END | Something is left (temporary plan, restore task or work folder). See the lines above." 'ERROR'
+    return 1
+}
+
+function Invoke-PDEspKeepAwakeMain {
+    param([switch]$Remove, [switch]$Force)
+
+    $script:PDDeployModeSafe = [string]$script:PDDeployMode
+    if ($script:PDDeployModeSafe -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,63}\z') { $script:PDDeployModeSafe = 'unknown' }
+    $script:PDSourceCommitSafe = [string]$script:PDSourceCommit
+    if ($script:PDSourceCommitSafe -cnotmatch '^[A-Za-z0-9._-]{1,80}\z') { $script:PDSourceCommitSafe = 'unknown' }
+
+    $isSystem = $false
+    try { $isSystem = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem } catch { $isSystem = $false }
+    $context = 'an administrator account'
+    if ($isSystem) { $context = 'SYSTEM' }
+    $mode = 'apply'
+    if ($Remove) { $mode = 'remove' } elseif ($Force) { $mode = 'apply (-Force)' }
+
+    Write-Log ""
+    Write-Log "===== PowerDeploy ESP keep-awake | START | $mode ====="
+    Write-Log "Deploy mode: $($script:PDDeployModeSafe) | Source commit: $($script:PDSourceCommitSafe) | Run as: $context | 64-bit process: $([Environment]::Is64BitProcess)"
+
+    if ($script:PDStamped -ne $true) {
+        Write-Log "This is the unstamped template: running with the default limits." 'WARNING'
+    }
+
+    $hours = ConvertTo-PDInt64OrNull $script:PDKeepAwakeHours
+    $days = ConvertTo-PDInt64OrNull $script:PDMaxDays
+    if (($null -eq $hours) -or ($hours -lt 1) -or ($hours -gt 168) -or ($null -eq $days) -or ($days -lt 1) -or ($days -gt 365)) {
+        Write-Log "SCRIPT END | The stamped limits are out of range (hours 1-168, days 1-365). Nothing was changed." 'ERROR'
+        return 1
+    }
+    $script:PDKeepAwakeHours = [int]$hours
+    $script:PDMaxDays = [int]$days
+    Write-Log "Limits: $($script:PDKeepAwakeHours) hour(s) after the first user sign-in, $($script:PDMaxDays) day(s) at most."
+
+    if (-not (Test-PDIsElevated)) {
+        Write-Log "SCRIPT END | Administrator rights (or SYSTEM) are required. Run from an elevated Windows PowerShell. Nothing was changed." 'ERROR'
+        return 1
+    }
+
+    if ($Remove) { return (Invoke-PDEspRemove) }
+
+    $code = Invoke-PDEspApply -Force:$Force
+    Write-Log "===== PowerDeploy ESP keep-awake | END | exit code $code ====="
+    return $code
+}
+
+##########
+## Main ##
+##########
+
+Initialize-PDEspConstants
+Initialize-PDLog
+$PDExitCode = Invoke-PDEspKeepAwakeMain -Remove:$Remove -Force:$Force
+# Fail-safe: only a single integer is a valid result.
+if ($PDExitCode -isnot [int]) { $PDExitCode = 1 }
+Exit $PDExitCode
