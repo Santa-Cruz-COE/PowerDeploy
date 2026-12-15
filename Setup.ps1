@@ -6086,7 +6086,7 @@ Function Show-EspKeepAwakeGuidedPlatformScript {
         Write-Log ""
         Write-Log "   9. Click Next to go to the Scope tags page. Add scope tags if the tenant uses them."
         Write-Log ""
-        Write-Log "  10. Click Next to go to the Assignments page. Assign a device group that contains the Autopilot devices (or All devices). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. It changes nothing on devices that have already finished setup. Start with a small test group of devices."
+        Write-Log "  10. Click Next to go to the Assignments page. Assign device groups or user groups (or All devices / All users). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. User groups run it when the user signs in, early in account setup, which is normally well before the device would go to sleep. Either way it runs as SYSTEM, changes nothing on devices that have already finished setup, and a second run (another user, another copy) is harmless. Start with a small test group."
         Write-Log ""
         Write-Log "  11. Click Next, then ""Add""."
         Write-Log ""
@@ -6107,7 +6107,7 @@ Function Show-EspKeepAwakeGuidedPlatformScript {
         Write-Log "        Enforce script signature check: No"
         Write-Log "        Run script in 64-bit PowerShell host: Yes"
         Write-Log ""
-        Write-Log "   3. Assignments: a device group that contains the Autopilot devices (or All devices). Device groups run it in the device setup phase, so the device is already kept awake when account setup starts."
+        Write-Log "   3. Assignments: device groups or user groups (or All devices / All users). Device groups run it in the device setup phase, so the device is already kept awake when account setup starts. User groups run it when the user signs in, early in account setup."
         Write-Log ""
         Write-Log "   4. Click ""Review + save"", then ""Save""."
         Write-Log ""
@@ -6138,7 +6138,7 @@ Function Read-EspKeepAwakeAssignment {
             Write-Log $KeepOption.Reason
         }
 
-        $Note = @("NOTE: Use device groups that contain the Autopilot devices (or /AllDevices). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. It changes nothing on devices that have already finished setup.")
+        $Note = @("NOTE: Device groups and user groups both work (or /AllDevices, /AllUsers). Device groups run the Intune Platform Script in the device setup phase, so the device is already kept awake when account setup starts. User groups run it when the user signs in, early in account setup, which is normally well before the device would go to sleep. It runs as SYSTEM either way and changes nothing on devices that have already finished setup.")
         if ($KeepOption.Available) { $Note += "Press Enter to keep the current assignments, or type exit to cancel." }
         else { $Note += "Type exit to cancel." }
 
@@ -6185,11 +6185,22 @@ Function Invoke-EspKeepAwakeIntuneDeletionList {
     )
 
     $EngineLog = { param($Message, $Level) Write-Log $Message $Level -LogOnly }
+    $AfterUpload = (@($JustUploadedIds).Count -gt 0)
 
     Write-Log ""
     Write-Log "==========================================================================================="
-    Write-Log "ESP KEEP-AWAKE PLATFORM SCRIPTS IN INTUNE"
+    if ($AfterUpload) {
+        Write-Log "OPTIONAL CLEANUP: DELETE OLD ESP KEEP-AWAKE COPIES FROM INTUNE"
+    } else {
+        Write-Log "VIEW AND DELETE ESP KEEP-AWAKE COPIES IN INTUNE"
+    }
     Write-Log "==========================================================================================="
+    Write-Log ""
+    if ($AfterUpload) {
+        Write-Log "The upload is finished. This last step is optional cleanup: it lists every ESP keep-awake Intune Platform Script in Intune, in all deploy modes, so old or duplicate copies (earlier versions, other deploy modes) can be deleted. The copy just uploaded is marked and cannot be deleted here."
+    } else {
+        Write-Log "This lists every ESP keep-awake Intune Platform Script in Intune, in all deploy modes, so old or duplicate copies (earlier versions, other deploy modes) can be deleted."
+    }
     Write-Log ""
     Write-Log "Reading the ESP keep-awake Intune Platform Scripts in Intune..."
 
@@ -6204,11 +6215,11 @@ Function Invoke-EspKeepAwakeIntuneDeletionList {
     $List = @(Get-PDOrgRegistryDeletionList -Inventory $Inventory -JustUploadedIds $JustUploadedIds)
 
     Write-Log ""
-    Write-Log "Every Intune Platform Script whose name starts with ""POWERDEPLOY ESP KEEP-AWAKE:"", in all deploy modes."
+    Write-Log "Copies found (every Intune Platform Script whose name starts with ""POWERDEPLOY ESP KEEP-AWAKE:""):"
     Write-Log ""
 
     if ($List.Count -eq 0) {
-        Write-Log "There are none in Intune." 'WARNING'
+        Write-Log "There are no ESP keep-awake Intune Platform Scripts in Intune, so there is nothing to delete." 'WARNING'
         return
     }
 
@@ -6223,12 +6234,12 @@ Function Invoke-EspKeepAwakeIntuneDeletionList {
     Write-Log ""
 
     if (@($List | Where-Object { $_.Selectable }).Count -eq 0) {
-        Write-Log "Only the Intune Platform Script just uploaded is in Intune, so there is nothing to delete."
+        Write-Log "No cleanup needed: the copy just uploaded is the only ESP keep-awake Intune Platform Script in Intune. Nothing was deleted."
         return
     }
 
     While ($true) {
-        Write-Log "Enter the numbers to delete, separated by commas, or press Enter to delete nothing." 'WARNING'
+        Write-Log "To delete old copies, enter their numbers, separated by commas. Press Enter to keep them all and delete nothing." 'WARNING'
         $Answer = [string](Read-Host "Numbers")
         $Selection = ConvertFrom-PDOrgRegistryDeletionSelection -Text $Answer -List $List
         if (@($Selection.Errors).Count -gt 0) {
@@ -6413,6 +6424,7 @@ Function Invoke-EspKeepAwakeIntuneAutoUpload {
         if ($Result.Success) {
             $Outcome.Reason = 'Done'
             $Outcome.Pending = $false
+            Write-Log "Next: an optional cleanup step lists any older ESP keep-awake copies in Intune so they can be deleted. Nothing is deleted without confirmation."
             Pause
             $JustUploaded = @(@($Result.Objects) | ForEach-Object { [string]$_.Id })
             Invoke-EspKeepAwakeIntuneDeletionList -AuthContext $Auth.AuthContext -JustUploadedIds $JustUploaded

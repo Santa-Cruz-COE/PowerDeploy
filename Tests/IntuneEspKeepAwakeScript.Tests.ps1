@@ -918,8 +918,11 @@ Add-TestCase 'K71' 'wizard text: product voice, the agreed menu, the Intune sett
                             'Modern Standby', 'It changes nothing on devices that have already finished setup.', 'restores the normal power plan and removes itself',
                             'UPLOAD ESP KEEP-AWAKE PLATFORM SCRIPT TO INTUNE', 'Devices > Scripts and remediations', 'Platform scripts tab', '""Windows 10 and later""',
                             'Run this script using the logged on credentials', 'Enforce script signature check', 'Run script in 64-bit PowerShell host',
-                            'device group that contains the Autopilot devices', 'Enter the numbers to delete, separated by commas, or press Enter to delete nothing.', '(just uploaded)',
-                            'ESP KEEP-AWAKE PLATFORM SCRIPTS IN INTUNE', 'POWERDEPLOY ESP KEEP-AWAKE:', '(for example: Test Devices; Lab Devices)', 'AUTOMATIC SETUP VIA API',
+                            'Device groups and user groups both work', 'Assign device groups or user groups', 'device groups or user groups (or All devices / All users)',
+                            'To delete old copies, enter their numbers, separated by commas. Press Enter to keep them all and delete nothing.', '(just uploaded)',
+                            'OPTIONAL CLEANUP: DELETE OLD ESP KEEP-AWAKE COPIES FROM INTUNE', 'VIEW AND DELETE ESP KEEP-AWAKE COPIES IN INTUNE',
+                            'The upload is finished. This last step is optional cleanup', 'No cleanup needed: the copy just uploaded is the only ESP keep-awake Intune Platform Script in Intune.',
+                            'Next: an optional cleanup step lists any older ESP keep-awake copies in Intune','POWERDEPLOY ESP KEEP-AWAKE:', '(for example: Test Devices; Lab Devices)', 'AUTOMATIC SETUP VIA API',
                             'Platform script file: ', 'The ESP keep-awake script file could not be generated. See the Generator_Logs folder for details.')) {
         Assert-True ($text.Contains($required.Replace('""', '"'))) "the wizard says: $required"
     }
@@ -1019,13 +1022,13 @@ Add-TestCase 'K80' 'wizard, menu 1 + automatic via API: generate (DeployMode onl
     Assert-Like '*The ESP keep-awake script file has been created.*' $log 'generated'
     Assert-Like '*Platform script file: *PowerDeploy-EspKeepAwake_abc1234_*' $log 'the output path is shown'
     Assert-Like '*ESP keep-awake Intune Platform Script: none exists for deploy mode PRODUCTION, so a new one will be created.*' $log 'the plan is stated'
-    Assert-Like '*NOTE: Use device groups that contain the Autopilot devices*' $log 'the device group note'
+    Assert-Like '*NOTE: Device groups and user groups both work*User groups run it when the user signs in*' $log 'the group note allows user groups'
     Assert-Like ('*Other ESP keep-awake Intune Platform Scripts are already assigned*' + $other + '*Autopilot Devices*') $log 'the overlap is shown with its ID and group'
     Assert-True ($log -notlike '*POWERDEPLOY ORG REGISTRY*') 'org registry scripts are never part of the overlap or the list'
     Assert-Like '*REVIEW - nothing has been changed in Intune yet*ESP KEEP-AWAKE INTUNE PLATFORM SCRIPT*File name: PowerDeploy-EspKeepAwake_abc1234.ps1*' $log 'the review'
     Assert-Like '*ESP keep-awake Intune Platform Script created, assigned and verified.*' $log 'reported'
     Assert-Like '*Intune admin center: https://intune.microsoft.com/*' $log 'with the link'
-    Assert-Like '*ESP KEEP-AWAKE PLATFORM SCRIPTS IN INTUNE*(just uploaded)*' $log 'the deletion list follows, marking the new copy'
+    Assert-Like '*Next: an optional cleanup step*OPTIONAL CLEANUP: DELETE OLD ESP KEEP-AWAKE COPIES FROM INTUNE*The upload is finished*(just uploaded)*' $log 'the cleanup list follows, announced and titled as optional cleanup, marking the new copy'
     Assert-Like '*Nothing was deleted.*' $log 'Enter deleted nothing'
     Assert-True ($log -notlike '*UPLOAD ESP KEEP-AWAKE PLATFORM SCRIPT TO INTUNE*') 'no guided steps after a verified upload'
     Assert-Like '*Done. Give the assigned devices time*' $log 'done'
@@ -1106,7 +1109,7 @@ Add-TestCase 'K83' 'wizard, guided manual steps: the Intune settings, the name a
     Assert-Like '*"Run this script using the logged on credentials", select: No*' $log 'runs as SYSTEM'
     Assert-Like '*"Enforce script signature check", select: No*' $log 'no signature check'
     Assert-Like '*"Run script in 64-bit PowerShell host", select: Yes*' $log '64-bit'
-    Assert-Like '*device group that contains the Autopilot devices*' $log 'device groups'
+    Assert-Like '*Assign device groups or user groups*User groups run it when the user signs in*' $log 'device or user groups'
 
     # Updating an existing copy instead.
     $run = Invoke-WizardScript -Answers @('1', '1', 'n') -Call { EspKeepAwake--InTune-Setup }

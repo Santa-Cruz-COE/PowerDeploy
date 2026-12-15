@@ -72,7 +72,9 @@
       - Run this script using the logged on credentials: No   (runs as SYSTEM)
       - Enforce script signature check:                 No
       - Run script in 64-bit PowerShell host:            Yes
-      - Assign to device groups (recommended), so it runs in the device setup phase.
+      - Assign to device groups or user groups. Device groups run it in the device setup phase;
+        user groups run it when the user signs in, early in account setup. It runs as SYSTEM
+        either way.
 
     Log: C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\PowerDeploy-EspKeepAwake.log when
     that folder exists (collected by the ESP "Collect logs" button and by MDM diagnostics),

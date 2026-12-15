@@ -295,7 +295,7 @@ The app wizard generates commands only for `WinGet`, `MSI-Private-AzureBlob`, `E
 - **Admin switches.** `-Remove` restores and cleans up now; `-Force` applies outside account setup for testing (recorded as forced: the restore then ignores the account-setup record and ends after the hours limit, the days limit, a plan change or `-Remove`).
 - **Log.** `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\PowerDeploy-EspKeepAwake.log` (collected by the ESP's Collect logs button), else `Logs\` inside the work folder.
 
-Intune settings: run as SYSTEM (logged on credentials: No), signature check: No, 64-bit host: Yes, assigned to a device group containing the Autopilot devices (or All devices) so it runs in the device setup phase. One copy per device is enough.
+Intune settings: run as SYSTEM (logged on credentials: No), signature check: No, 64-bit host: Yes, assigned to device groups or user groups (or All devices / All users). Device groups run it in the device setup phase, so the device is kept awake before account setup starts; user groups run it at the user's first sign-in, early in account setup (in the 2026-12-11 test the device slept about 12 minutes after sign-in, so that is normally in time, but not verified with a user assignment). Either way it runs as SYSTEM, and the guard makes a second run (another user, another copy) harmless. One copy per device is enough.
 
 ### 5.5 Detection and verification model (the reliability core)
 
