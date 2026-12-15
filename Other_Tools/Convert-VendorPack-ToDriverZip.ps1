@@ -88,6 +88,11 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 
 # --- Helpers --------------------------------------------------------------
 
+# Shared brand list, folder and PresetDriver naming (one copy for every printer-driver tool).
+$PrinterDriverHelpers = "$ScriptDir\PrinterDriver_Helpers.ps1"
+if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
+. $PrinterDriverHelpers
+
 function Write-Log {
     param(
         [string]$Message,
@@ -137,56 +142,6 @@ function Find-SevenZip {
     return $null
 }
 
-function Get-VendorFolder {
-    <#
-      Maps a driver name to the manufacturer folder in the blob layout:
-          printers/Drivers/<VendorFolder>/<file>.zip
-      Returns "Other" when no manufacturer can be identified from the name
-      (e.g. "DTC1250e Card Printer", "Generic / Text Only").
-
-      Deliberately an ORDERED ARRAY, not a hashtable: PowerShell does not
-      guarantee hashtable key order, and the more specific patterns have to be
-      tested before the shorter ones.
-
-      Keep this list in sync with Export-PrinterServer-Drivers.ps1 and
-      Convert-PrinterCSV-ToJSON.ps1 - these scripts are intentionally standalone
-      (Script A has to run on the print server on its own), so the helper is
-      duplicated rather than shared.
-    #>
-    param([string]$DriverName)
-
-    if ([string]::IsNullOrWhiteSpace($DriverName)) { return 'Other' }
-
-    $map = @(
-        @{ Pattern = 'KONICA\s*MINOLTA';     Folder = 'KonicaMinolta' }
-        @{ Pattern = 'Hewlett[-\s]?Packard'; Folder = 'HP' }
-        @{ Pattern = '\bHP\b';               Folder = 'HP' }
-        @{ Pattern = '\bCanon\b';            Folder = 'Canon' }
-        @{ Pattern = '\bXerox\b';            Folder = 'Xerox' }
-        @{ Pattern = '\bRicoh\b';            Folder = 'Ricoh' }
-        @{ Pattern = '\bBrother\b';          Folder = 'Brother' }
-        @{ Pattern = '\bLexmark\b';          Folder = 'Lexmark' }
-        @{ Pattern = '\bEpson\b';            Folder = 'Epson' }
-        @{ Pattern = '\bKyocera\b';          Folder = 'Kyocera' }
-        @{ Pattern = '\bSharp\b';            Folder = 'Sharp' }
-        @{ Pattern = '\bToshiba\b';          Folder = 'Toshiba' }
-        @{ Pattern = '\bOKI\b';              Folder = 'OKI' }
-        @{ Pattern = '\bZebra\b';            Folder = 'Zebra' }
-        @{ Pattern = '\bDymo\b';             Folder = 'Dymo' }
-        @{ Pattern = '\bEvolis\b';           Folder = 'Evolis' }
-        @{ Pattern = '\bFargo\b';            Folder = 'Fargo' }
-        @{ Pattern = '\bSamsung\b';          Folder = 'Samsung' }
-        @{ Pattern = '\bDell\b';             Folder = 'Dell' }
-        @{ Pattern = '\bAdobe\b';            Folder = 'Adobe' }
-        @{ Pattern = '\bMicrosoft\b';        Folder = 'Microsoft' }
-    )
-
-    foreach ($e in $map) {
-        if ($DriverName -imatch $e.Pattern) { return $e.Folder }
-    }
-    return 'Other'
-}
-
 function Get-INFDriverInfo {
     <#
       Parses one INF the way Windows does:
@@ -201,6 +156,8 @@ function Get-INFDriverInfo {
     $Result = [PSCustomObject][ordered]@{
         Path          = $Path
         DriverNames   = @()
+        # The maker names the [Manufacturer] section declares (e.g. "Fargo").
+        Manufacturers = @()
         Decorations   = @()
         SupportsAmd64 = $false
         SupportsArm64 = $false
@@ -227,6 +184,7 @@ function Get-INFDriverInfo {
     if (-not $MfgKey) { return $Result }
 
     $ModelSectionNames = New-Object System.Collections.ArrayList
+    $MfgNameRefs = New-Object System.Collections.ArrayList
     foreach ($entry in $Sections[$MfgKey]) {
         # e.g.  %HP%=HP,NTAMD64      or   %KM%=KONICA MINOLTA, NTamd64, NTamd64.6.0
         $eq = $entry.IndexOf('=')
@@ -237,6 +195,8 @@ function Get-INFDriverInfo {
 
         $Base = $parts[0]
         [void]$ModelSectionNames.Add($Base)
+        # Left of "=": the maker name, quoted or a %Token% resolved through [Strings] below.
+        [void]$MfgNameRefs.Add($entry.Substring(0, $eq).Trim())
 
         if ($parts.Count -gt 1) {
             foreach ($dec in $parts[1..($parts.Count - 1)]) {
@@ -257,7 +217,10 @@ function Get-INFDriverInfo {
     $StrKey = $Sections.Keys | Where-Object { $_ -ieq 'Strings' } | Select-Object -First 1
     if ($StrKey) {
         foreach ($s in $Sections[$StrKey]) {
-            if ($s -match '^\s*([^=]+?)\s*=\s*"?(.*?)"?\s*$') { $Strings[$Matches[1]] = $Matches[2] }
+            # Value is "quoted" or bare; a ; comment after it is not part of the value.
+            if ($s -match '^\s*([^=]+?)\s*=\s*(?:"([^"]*)"|([^;]*?))\s*(?:;.*)?$') {
+                $Strings[$Matches[1]] = if ($Matches.ContainsKey(2)) { $Matches[2] } else { $Matches[3] }
+            }
         }
     }
 
@@ -279,6 +242,10 @@ function Get-INFDriverInfo {
     }
 
     $Result.DriverNames = @($Names)
+    $Result.Manufacturers = @($MfgNameRefs | ForEach-Object {
+        if ($_ -match '^%([^%]+)%$') { if ($Strings.ContainsKey($Matches[1].Trim())) { $Strings[$Matches[1].Trim()] } }
+        else { $_.Trim('"') }
+    } | Where-Object { $_ } | Select-Object -Unique)
     # An INF with no decorations at all is undecorated/legacy - treat as usable.
     if ($Result.Decorations.Count -eq 0) { $Result.SupportsAmd64 = $true }
     return $Result
@@ -476,13 +443,22 @@ Try {
     $ZipSizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 
     # --- 5. Emit the JSON drivers[] entry ---------------------------------
+    # The declared maker decides the brand folder (the driver name only when no maker is known).
+    # An INF can declare several makers: use the first one, in INF order, the brand list knows.
+    $BrandMaker = $null
+    foreach ($Maker in @($Chosen.Manufacturers)) {
+        if ((Get-VendorFolder -Manufacturer $Maker) -ne 'Other') { $BrandMaker = $Maker; break }
+    }
+
+    # Same code rule as the print-server export, with the architecture(s) this INF declares
+    # instead of a fixed X64, and no server suffix: a vendor pack has no server.
     if ([string]::IsNullOrWhiteSpace($PresetDriver)) {
-        $PresetDriver = (($FinalDriverName -replace '[^A-Za-z0-9]+', '_').Trim('_').ToUpper()) + "_WIN_" + ($ArchLabel -replace '-', '_').ToUpper()
+        $PresetDriver = Get-PresetDriverCode -DriverName $FinalDriverName -Arch $ArchLabel
     }
 
     # Group by manufacturer so the blob layout stays navigable:
     #   printers/Drivers/KonicaMinolta/<zip>   not   printers/Drivers/<zip>
-    $VendorFolder = Get-VendorFolder -DriverName $FinalDriverName
+    $VendorFolder = Get-VendorFolder -DriverName $FinalDriverName -Manufacturer $BrandMaker
     $BlobPath = "$($BlobPathPrefix.TrimEnd('/'))/$VendorFolder/$ZipName"
 
     # TODO: auto-fill KnownModels when the INF actually declares real model names.

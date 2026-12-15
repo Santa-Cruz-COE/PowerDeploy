@@ -46,55 +46,10 @@ $ExportDir = "$WorkingDirectory\TEMP\PrintServer_Exports"
 
 # --- Helpers --------------------------------------------------------------
 
-function Get-VendorFolder {
-    <#
-      Maps a driver name to the manufacturer folder in the blob layout:
-          printers/Drivers/<VendorFolder>/<file>.zip
-      Returns "Other" when no manufacturer can be identified from the name
-      (e.g. "DTC1250e Card Printer", "Generic / Text Only").
-
-      Deliberately an ORDERED ARRAY, not a hashtable: PowerShell does not
-      guarantee hashtable key order, and the more specific patterns have to be
-      tested before the shorter ones.
-
-      Keep this list in sync with Export-PrinterServer-Drivers.ps1 and
-      Convert-VendorPack-ToDriverZip.ps1 - these scripts are intentionally
-      standalone, so the helper is duplicated rather than shared.
-    #>
-    param([string]$DriverName)
-
-    if ([string]::IsNullOrWhiteSpace($DriverName)) { return 'Other' }
-
-    $map = @(
-        @{ Pattern = 'KONICA\s*MINOLTA';     Folder = 'KonicaMinolta' }
-        @{ Pattern = 'Hewlett[-\s]?Packard'; Folder = 'HP' }
-        @{ Pattern = '\bHP\b';               Folder = 'HP' }
-        @{ Pattern = '\bCanon\b';            Folder = 'Canon' }
-        @{ Pattern = '\bXerox\b';            Folder = 'Xerox' }
-        @{ Pattern = '\bRicoh\b';            Folder = 'Ricoh' }
-        @{ Pattern = '\bBrother\b';          Folder = 'Brother' }
-        @{ Pattern = '\bLexmark\b';          Folder = 'Lexmark' }
-        @{ Pattern = '\bEpson\b';            Folder = 'Epson' }
-        @{ Pattern = '\bKyocera\b';          Folder = 'Kyocera' }
-        @{ Pattern = '\bSharp\b';            Folder = 'Sharp' }
-        @{ Pattern = '\bToshiba\b';          Folder = 'Toshiba' }
-        @{ Pattern = '\bOKI\b';              Folder = 'OKI' }
-        @{ Pattern = '\bZebra\b';            Folder = 'Zebra' }
-        @{ Pattern = '\bDymo\b';             Folder = 'Dymo' }
-        @{ Pattern = '\bEvolis\b';           Folder = 'Evolis' }
-        @{ Pattern = '\bFargo\b';            Folder = 'Fargo' }
-        @{ Pattern = '\bSamsung\b';          Folder = 'Samsung' }
-        @{ Pattern = '\bDell\b';             Folder = 'Dell' }
-        @{ Pattern = '\bAdobe\b';            Folder = 'Adobe' }
-        @{ Pattern = '\bMicrosoft\b';        Folder = 'Microsoft' }
-    )
-
-    foreach ($e in $map) {
-        if ($DriverName -imatch $e.Pattern) { return $e.Folder }
-    }
-    return 'Other'
-}
-
+# Shared brand list, folder and PresetDriver naming (one copy for every printer-driver tool).
+$PrinterDriverHelpers = "$PSScriptRoot\PrinterDriver_Helpers.ps1"
+if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
+. $PrinterDriverHelpers
 
 Try {
 
@@ -280,9 +235,9 @@ Try {
                     # identical placeholder on both is an easy way to end up
                     # pointing them at the same file by accident.
                     DriverZip    = if ($wasSplit) {
-                                       "printers/Drivers/$(Get-VendorFolder -DriverName ($row.DriverName).Trim())/PASTE_ZIP_FOR_$($infLeaf)_HERE.zip"
+                                       "printers/Drivers/$(Get-VendorFolder -DriverName ($row.DriverName).Trim() -Manufacturer $row.Manufacturer_EXCLUDED)/PASTE_ZIP_FOR_$($infLeaf)_HERE.zip"
                                    } else {
-                                       "printers/Drivers/$(Get-VendorFolder -DriverName ($row.DriverName).Trim())/PASTE_ZIP_FILENAME_HERE.zip"
+                                       "printers/Drivers/$(Get-VendorFolder -DriverName ($row.DriverName).Trim() -Manufacturer $row.Manufacturer_EXCLUDED)/PASTE_ZIP_FILENAME_HERE.zip"
                                    }
                 }
             } else {

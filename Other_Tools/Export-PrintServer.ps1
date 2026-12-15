@@ -3,7 +3,7 @@ One-pass print-server export: printer queues -> reviewable CSV -> PrinterData.js
 with each driver's DriverZip path already filled in. Setup.ps1: Printer--Export-From-PrintServer.
 
   .\Export-PrintServer.ps1                           # this computer is the print server
-  .\Export-PrintServer.ps1 -ComputerName PRINTSRV    # read a remote print server (needs admin there)
+  .\Export-PrintServer.ps1 -ComputerName PRINTSRV    # read a remote print server (drivers come from its print$ share)
 
 Changes nothing on the print server, uploads nothing, and never touches the live PrinterData.json.
 Output:
@@ -38,12 +38,12 @@ $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).ProviderPath
 $CsvPath  = Join-Path $OutputDirectory "$ServerName.printers.csv"
 $JsonPath = Join-Path $OutputDirectory "$ServerName.PrinterData.json"
 
-# Driver files are copied through the server's admin share. Say so now, not after the CSV review.
-if ($IsRemote -and -not (Test-Path "\\$ServerName\C$\Windows" -ErrorAction SilentlyContinue)) {
+# Driver packages are read from the server's print$ share. Say so now, not after the CSV review.
+if ($IsRemote -and -not (Test-Path "\\$ServerName\print$\x64\PCC" -ErrorAction SilentlyContinue)) {
     Write-Host ""
-    Write-Warning "This account cannot read \\$ServerName\C$, so driver files cannot be copied."
-    Write-Warning "For driver zips, run Setup.ps1 with an account that is an administrator on $ServerName, or run it on $ServerName."
-    if (-not $NoPause) { Read-Host "Press Enter to export the printer list without driver zips, or Ctrl+C to stop" | Out-Null }
+    Write-Warning "\\$ServerName\print$\x64\PCC cannot be read (the share is missing, blocked, or holds no 64-bit packages)."
+    Write-Warning "Driver zips can then only come from its C$ share, which needs administrator rights on $ServerName. Running Setup on $ServerName always works."
+    if (-not $NoPause) { Read-Host "Press Enter to continue (drivers that cannot be read get PASTE_ placeholders), or Ctrl+C to stop" | Out-Null }
 }
 
 Write-Host ""

@@ -714,7 +714,7 @@ Function Printer--Export-From-PrintServer {
     Write-Log ""
     Write-Log "Exports printers and their drivers from a Windows print server into a PrinterData.json file and driver zips."
     Write-Log "Nothing is changed on the print server and nothing is uploaded."
-    Write-Log "Reading another server needs an account with administrator rights on it."
+    Write-Log "Another server can be read from here: drivers come from its print$ share, which needs no administrator rights on it. Only a driver missing from print$ needs them."
     Write-Log ""
 
     $ServerName = ([string](Read-Host "Print server name (leave blank if this computer is the print server)")).Trim().TrimStart('\')

@@ -3,8 +3,12 @@ NOTE: Review the output before merging it into PrinterData.json. Installing a pr
 an exported zip has not been verified yet.
 
 INSTRUCTIONS:
-Run this on the print server, or point it at one with -ComputerName (which needs
-administrator rights on that server: files are read through its C$ share).
+Run this on the print server, or point it at one with -ComputerName.
+
+Remote: each driver is read from the server's print$ share (x64\PCC\<package>.cab). That is
+where a print server keeps complete driver packages for its clients, so no administrator
+rights are needed. A driver with no cab there is read through the server's C$ share
+instead, which does need administrator rights on the server.
 Setup.ps1 runs this through Printer--Export-From-PrintServer (see Export-PrintServer.ps1).
 
 WHAT IT DOES AND WHY
@@ -83,66 +87,10 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 
 # --- Helpers --------------------------------------------------------------
 
-function Get-PresetDriverCode {
-    # Same slug convention as Export-PrinterServer-CSV.ps1 so the two tools agree.
-    param([string]$Name)
-    if ([string]::IsNullOrWhiteSpace($Name)) { return "" }
-    $vendorMap = @{
-        'HP'='HP'; 'Hewlett'='HP'; 'KONICA MINOLTA'='KM'; 'Konica'='KM'; 'Canon'='CANON'
-        'Xerox'='XEROX'; 'Ricoh'='RICOH'; 'Brother'='BROTHER'; 'Lexmark'='LEXMARK'
-        'Epson'='EPSON'; 'Kyocera'='KYOCERA'; 'Sharp'='SHARP'; 'Toshiba'='TOSHIBA'
-    }
-    $prefix = $null
-    foreach ($k in $vendorMap.Keys) { if ($Name -match [regex]::Escape($k)) { $prefix = $vendorMap[$k]; break } }
-    $slug = ($Name -replace '[^A-Za-z0-9]+','_').Trim('_').ToUpper()
-    if ($prefix -and $slug -notmatch "^$prefix`_") { $slug = "$prefix`_$slug" }
-    return "$slug`_WIN_X64"
-}
-
-function Get-VendorFolder {
-    <#
-      Maps a driver name to the manufacturer folder in the blob layout:
-          printers/Drivers/<VendorFolder>/<file>.zip
-      Returns "Other" when no manufacturer can be identified from the name
-      (e.g. "DTC1250e Card Printer", "Generic / Text Only").
-
-      Deliberately an ORDERED ARRAY, not a hashtable: PowerShell does not
-      guarantee hashtable key order, and the more specific patterns have to be
-      tested before the shorter ones.
-    #>
-    param([string]$DriverName)
-
-    if ([string]::IsNullOrWhiteSpace($DriverName)) { return 'Other' }
-
-    $map = @(
-        @{ Pattern = 'KONICA\s*MINOLTA';     Folder = 'KonicaMinolta' }
-        @{ Pattern = 'Hewlett[-\s]?Packard'; Folder = 'HP' }
-        @{ Pattern = '\bHP\b';               Folder = 'HP' }
-        @{ Pattern = '\bCanon\b';            Folder = 'Canon' }
-        @{ Pattern = '\bXerox\b';            Folder = 'Xerox' }
-        @{ Pattern = '\bRicoh\b';            Folder = 'Ricoh' }
-        @{ Pattern = '\bBrother\b';          Folder = 'Brother' }
-        @{ Pattern = '\bLexmark\b';          Folder = 'Lexmark' }
-        @{ Pattern = '\bEpson\b';            Folder = 'Epson' }
-        @{ Pattern = '\bKyocera\b';          Folder = 'Kyocera' }
-        @{ Pattern = '\bSharp\b';            Folder = 'Sharp' }
-        @{ Pattern = '\bToshiba\b';          Folder = 'Toshiba' }
-        @{ Pattern = '\bOKI\b';              Folder = 'OKI' }
-        @{ Pattern = '\bZebra\b';            Folder = 'Zebra' }
-        @{ Pattern = '\bDymo\b';             Folder = 'Dymo' }
-        @{ Pattern = '\bEvolis\b';           Folder = 'Evolis' }
-        @{ Pattern = '\bFargo\b';            Folder = 'Fargo' }
-        @{ Pattern = '\bSamsung\b';          Folder = 'Samsung' }
-        @{ Pattern = '\bDell\b';             Folder = 'Dell' }
-        @{ Pattern = '\bAdobe\b';            Folder = 'Adobe' }
-        @{ Pattern = '\bMicrosoft\b';        Folder = 'Microsoft' }
-    )
-
-    foreach ($e in $map) {
-        if ($DriverName -imatch $e.Pattern) { return $e.Folder }
-    }
-    return 'Other'
-}
+# Shared brand list, folder and PresetDriver naming (one copy for every printer-driver tool).
+$PrinterDriverHelpers = "$ScriptDir\PrinterDriver_Helpers.ps1"
+if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
+. $PrinterDriverHelpers
 
 function Test-IsAdmin {
     try {
@@ -152,6 +100,8 @@ function Test-IsAdmin {
     } catch { return $false }
 }
 
+
+$ServerSuffix = Get-ServerSuffix -Name $PrintServerName
 
 # --- Main -----------------------------------------------------------------
 
@@ -195,13 +145,23 @@ Try {
 
         $inStore = ($drv.InfPath -like '*\DriverStore\FileRepository\*')
         $pkgDir  = if ($drv.InfPath) { Split-Path $drv.InfPath -Parent } else { $null }
-        # InfPath is a path on the print server; reach it through the admin share.
-        if ($pkgDir -and $Remote.Count) { $pkgDir = "\\$PrintServerName\" + ($pkgDir -replace '^([A-Za-z]):\\', '$1$$\') }
+        $pkgCab  = $null
         $files   = 0
         $sizeMB  = 0
 
-        $readable = [bool]($pkgDir -and (Test-Path -LiteralPath $pkgDir -ErrorAction SilentlyContinue))
-        if ($inStore -and $readable) {
+        if ($pkgDir -and $Remote.Count) {
+            # The print server keeps each package as print$\x64\PCC\<driver store folder name>.cab.
+            $cab = "\\$PrintServerName\print$\x64\PCC\$(Split-Path $pkgDir -Leaf).cab"
+            if ($inStore -and (Test-Path -LiteralPath $cab -PathType Leaf -ErrorAction SilentlyContinue)) {
+                $pkgCab = $cab
+                $sizeMB = [math]::Round((Get-Item -LiteralPath $cab).Length / 1MB, 2)
+            }
+            # Otherwise InfPath is a path on the print server; reach it through the admin share.
+            $pkgDir = "\\$PrintServerName\" + ($pkgDir -replace '^([A-Za-z]):\\', '$1$$\')
+        }
+
+        $readable = [bool]$pkgCab -or [bool]($pkgDir -and (Test-Path -LiteralPath $pkgDir -ErrorAction SilentlyContinue))
+        if ($inStore -and $readable -and -not $pkgCab) {
             $fi = @(Get-ChildItem -LiteralPath $pkgDir -Recurse -File -ErrorAction SilentlyContinue)
             $files  = $fi.Count
             $sizeMB = [math]::Round((($fi | Measure-Object Length -Sum).Sum) / 1MB, 2)
@@ -209,9 +169,11 @@ Try {
 
         [PSCustomObject][ordered]@{
             DriverName   = $drv.Name
+            Manufacturer = $drv.Manufacturer
             INFFile      = if ($drv.InfPath) { Split-Path $drv.InfPath -Leaf } else { "" }
             InfPath      = $drv.InfPath
             PackageDir   = $pkgDir
+            PackageCab   = $pkgCab
             InDriverStore= $inStore
             Readable     = $readable
             FileCount    = $files
@@ -230,6 +192,9 @@ Try {
         Write-Host ("      INF        : {0}" -f $r.INFFile)
         if ($r.InDriverStore -and -not $r.Readable) {
             Write-Host ("      NOT READABLE: {0}" -f $r.PackageDir) -ForegroundColor Magenta
+        } elseif ($r.PackageCab) {
+            Write-Host ("      Package    : {0}" -f $r.PackageCab)
+            Write-Host ("      Size       : {0} MB (compressed)" -f $r.SizeMB)
         } elseif ($r.InDriverStore) {
             Write-Host ("      Package    : {0}" -f $r.PackageDir)
             Write-Host ("      Contents   : {0} files, {1} MB" -f $r.FileCount, $r.SizeMB)
@@ -254,25 +219,48 @@ Try {
     foreach ($r in $Resolved) {
 
         $SafeName = ($r.DriverName -replace '[^A-Za-z0-9]+','_').Trim('_')
-        $Vendor   = Get-VendorFolder -DriverName $r.DriverName
-        $ZipName  = "$SafeName-x64.zip"
+        $Vendor   = Get-VendorFolder -DriverName $r.DriverName -Manufacturer $r.Manufacturer
+        $ZipName  = "$SafeName-x64-$ServerSuffix.zip"
         # Two driver names can reduce to the same file name; keep both zips.
         $n = 1
-        while ($Entries | Where-Object { $_.DriverZip -like "*/$Vendor/$ZipName" }) { $n++; $ZipName = "$SafeName-$n-x64.zip" }
+        while ($Entries | Where-Object { $_.DriverZip -like "*/$Vendor/$ZipName" }) { $n++; $ZipName = "$SafeName-$n-x64-$ServerSuffix.zip" }
         $BlobPath = "$($BlobPathPrefix.TrimEnd('/'))/$Vendor/$ZipName"
         # Local folders mirror the blob path, so the whole tree can be uploaded as is.
         $ZipPath  = Join-Path $OutputDirectory ($BlobPath -replace '/', '\')
         $SourceDir = $null
+        $ExtractDir = $null
 
-        if ($r.InDriverStore -and $r.Readable) {
+        if ($r.PackageCab) {
+
+            # Remote, from print$: unpack the server's own copy of the package. Unpacked in the
+            # PowerDeploy TEMP folder, outside the output folder, so an interrupted run leaves
+            # nothing in the tree that gets uploaded.
+            $ExtractDir = Join-Path "$WorkingDirectory\TEMP\PrintServer_Unpack" $SafeName
+            if (Test-Path -LiteralPath $ExtractDir) { Remove-Item -LiteralPath $ExtractDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+            Write-Host "Unpacking '$($r.DriverName)' from: $($r.PackageCab)"
+            $out = & "$env:WINDIR\System32\expand.exe" -F:* $r.PackageCab $ExtractDir 2>&1
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $ExtractDir $r.INFFile))) {
+                Write-Warning "Could not unpack '$($r.DriverName)' (expand exit $LASTEXITCODE, or $($r.INFFile) missing). Skipping."
+                $out | Select-Object -Last 3 | ForEach-Object { Write-Host "      $_" }
+                Remove-Item -LiteralPath $ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+                continue
+            }
+            $SourceDir = $ExtractDir
+
+        } elseif ($r.InDriverStore -and $r.Readable) {
 
             # Normal path: Windows already flattened and resolved this for us.
             $SourceDir = $r.PackageDir
 
         } else {
 
+            if ($Remote.Count -and -not $r.InDriverStore) {
+                Write-Warning "'$($r.DriverName)' is not in the Driver Store on $PrintServerName (INF: '$($r.InfPath)'). Run this on the print server instead. Skipping."
+                continue
+            }
             if ($Remote.Count) {
-                Write-Warning "'$($r.DriverName)': driver files not readable at '$($r.PackageDir)'. Check admin rights on $PrintServerName, or run this on the print server. Skipping."
+                Write-Warning "'$($r.DriverName)': no package in \\$PrintServerName\print$\x64\PCC, and '$($r.PackageDir)' is not readable (needs administrator rights on $PrintServerName). Run this on the print server instead. Skipping."
                 continue
             }
             if (-not $r.InfPath) {
@@ -303,6 +291,8 @@ Try {
         } catch {
             Write-Warning "Could not package '$($r.DriverName)': $_"
             continue
+        } finally {
+            if ($ExtractDir) { Remove-Item -LiteralPath $ExtractDir -Recurse -Force -ErrorAction SilentlyContinue }
         }
 
         $ZipMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
@@ -332,7 +322,7 @@ Try {
         # Deferred deliberately - not blocking, and the field is documentation
         # only (the installer never reads KnownModels).
         [void]$Entries.Add([PSCustomObject][ordered]@{
-            PresetDriver = Get-PresetDriverCode -Name $r.DriverName
+            PresetDriver = Get-PresetDriverCode -DriverName $r.DriverName -ServerSuffix $ServerSuffix
             DriverName   = $r.DriverName
             INFFile      = $r.INFFile
             DriverZip    = $BlobPath

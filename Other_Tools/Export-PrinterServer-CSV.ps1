@@ -32,28 +32,10 @@ $PrintServerName = if ($Remote.Count) { $ComputerName } else { $env:COMPUTERNAME
 
 # --- Helpers --------------------------------------------------------------
 
-# Suggest a PresetDriver "code" (links a printer to the drivers[] section of the JSON).
-# Only a starting point - rename in the CSV to match your own convention.
-function Get-PresetDriverCode {
-    param([string]$DriverName)
-
-    if ([string]::IsNullOrWhiteSpace($DriverName)) { return "" }
-
-    $vendorMap = @{
-        'HP'='HP'; 'Hewlett'='HP'; 'KONICA MINOLTA'='KM'; 'Konica'='KM'; 'Canon'='CANON'
-        'Xerox'='XEROX'; 'Ricoh'='RICOH'; 'Brother'='BROTHER'; 'Lexmark'='LEXMARK'
-        'Epson'='EPSON'; 'Kyocera'='KYOCERA'; 'Sharp'='SHARP'; 'Toshiba'='TOSHIBA'
-    }
-    $prefix = $null
-    foreach ($key in $vendorMap.Keys) {
-        if ($DriverName -match [regex]::Escape($key)) { $prefix = $vendorMap[$key]; break }
-    }
-
-    $slug = ($DriverName -replace '[^A-Za-z0-9]+', '_').Trim('_').ToUpper()
-    if ($prefix -and $slug -notmatch "^$prefix`_") { $slug = "$prefix`_$slug" }
-
-    return "$slug`_WIN_X64"
-}
+# Shared brand list, folder and PresetDriver naming (one copy for every printer-driver tool).
+$PrinterDriverHelpers = "$PSScriptRoot\PrinterDriver_Helpers.ps1"
+if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
+. $PrinterDriverHelpers
 
 # Zero-pad an IPv4 address to match the "010.009.028.106" PortName style used in the
 # JSON template. Anything that is not a clean IPv4 address is returned unchanged.
@@ -70,6 +52,8 @@ function Get-PaddedIP {
     }
 }
 
+
+$ServerSuffix = Get-ServerSuffix -Name $PrintServerName
 
 # --- Main -----------------------------------------------------------------
 
@@ -119,11 +103,14 @@ Try {
             PortName                 = if ($paddedIP) { $paddedIP } else { $printer.PortName }
             PortName_Raw_EXCLUDED    = $printer.PortName
             PortName_Padded_EXCLUDED = $paddedIP
-            PresetDriver             = Get-PresetDriverCode -DriverName $printer.DriverName
+            PresetDriver             = Get-PresetDriverCode -DriverName $printer.DriverName -ServerSuffix $ServerSuffix
             DriverName               = $printer.DriverName
             # Bare file name: the installer looks for it at the root of the DriverZip.
             INFFile                  = if ($driver.InfPath) { Split-Path $driver.InfPath -Leaf } else { "" }
             INFPath_Full_EXCLUDED    = $driver.InfPath
+            # The maker the driver declares. Used only to pick the brand folder, checked before
+            # the driver name (Convert-PrinterCSV-ToJSON.ps1); never written to the JSON.
+            Manufacturer_EXCLUDED    = $driver.Manufacturer
 
             # Optional fields to fill in by hand. Model is not stored on a print server.
             Model                    = ""
