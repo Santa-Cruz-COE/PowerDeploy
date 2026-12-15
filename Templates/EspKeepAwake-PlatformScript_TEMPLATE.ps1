@@ -76,10 +76,17 @@
         user groups run it when the user signs in, early in account setup. It runs as SYSTEM
         either way.
 
-    Log: C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\PowerDeploy-EspKeepAwake.log when
-    that folder exists (collected by the ESP "Collect logs" button and by MDM diagnostics),
-    otherwise C:\Program Files\PowerDeploy-EspKeepAwake\Logs\PowerDeploy-EspKeepAwake.log (inside
-    the work folder, only once it is locked down). The restore script logs to the same file.
+    Log: PowerDeploy's own log folder, <working directory>\Logs\Config_Logs (the working directory
+    is stamped by the generator, for example C:\ProgramData\PowerDeploy--<MODE>), like the other
+    PowerDeploy endpoint scripts:
+      - this script (apply or -Remove): one file per run,
+        PowerDeploy-EspKeepAwake_PlatformScript._Log_<yyyyMMdd_HHmmss>.log
+      - the restore task (every 10 minutes): one file per day, appended to,
+        PowerDeploy-EspKeepAwake_Restore._Log_<yyyyMMdd>.log
+    The folder is created if missing. A log that cannot be written (or a log path that runs through
+    a junction or symbolic link) never stops the script: output continues on the console only.
+    Unstamped (no working directory): console only. Nothing but the restore script and state.json
+    is ever written into the work folder in Program Files.
 
     Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
     1 = not elevated, or anything failed (whatever this run changed was undone).
@@ -100,11 +107,12 @@ param(
 # Stamped values (replaced by the generator; the unstamped defaults are usable)
 # ---------------------------------------------------------------------------
 #__PD_STAMP_BEGIN__
-$PDStamped        = $false
-$PDDeployMode     = ''
-$PDSourceCommit   = ''
-$PDKeepAwakeHours = 8
-$PDMaxDays        = 30
+$PDStamped          = $false
+$PDDeployMode       = ''
+$PDSourceCommit     = ''
+$PDWorkingDirectory = ''
+$PDKeepAwakeHours   = 8
+$PDMaxDays          = 30
 #__PD_STAMP_END__
 
 ###############
@@ -113,9 +121,6 @@ $PDMaxDays        = 30
 
 # Every fixed value, in one function so the restore script gets exactly the same values.
 function Initialize-PDEspConstants {
-    $programData = [Environment]::GetFolderPath('CommonApplicationData')
-    if ([string]::IsNullOrWhiteSpace($programData) -or ($programData -notmatch '^[A-Za-z]:\\')) { $programData = 'C:\ProgramData' }
-
     # The work folder lives under the native (64-bit) Program Files, where standard users cannot
     # create folders or files (C:\ProgramData lets any user create folders). ProgramW6432 is the
     # native path even in a 32-bit host; then the known folder; then the system drive.
@@ -139,9 +144,9 @@ function Initialize-PDEspConstants {
     $script:PDTaskName          = 'ESP Keep-Awake Restore'
     $script:PDPowerCfgPath      = Join-Path $env:SystemRoot 'System32\powercfg.exe'
     $script:PDPowerShellPath    = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $script:PDImeLogFolder      = Join-Path $programData 'Microsoft\IntuneManagementExtension\Logs'
-    $script:PDLogFileName       = 'PowerDeploy-EspKeepAwake.log'
-    $script:PDLogMaxBytes       = 1048576
+    # Same check the generator applies to the working directory it stamps (\z, not $: .NET's $ also
+    # matches before a final newline).
+    $script:PDWorkingDirectoryPattern = '^[A-Za-z]:\\[A-Za-z0-9 ._\\()-]*\z'
     $script:PDSidSystem         = 'S-1-5-18'
     $script:PDSidAdmins         = 'S-1-5-32-544'
 
@@ -159,69 +164,65 @@ function Initialize-PDEspConstants {
 # Logging
 # ---------------------------------------------------------------------------
 
-# The log goes to the Intune Management Extension log folder when it exists. Otherwise it goes
-# inside the work folder, and only once that folder is confirmed locked down: until then lines are
-# kept in memory (and shown on the console). A write into a folder other accounts control could be
-# redirected through a link to any file.
+# PowerDeploy's own log folder, like the other endpoint scripts (Templates\OrgRegistry-PlatformScript
+# _TEMPLATE.ps1): <working directory>\Logs\Config_Logs. -Mode PlatformScript (apply / -Remove): one
+# file per run. -Mode Restore (the task, every 10 minutes): one file per day, appended to. No usable
+# working directory (unstamped, or not a plain local path): no log file, console only. A log inside
+# the Program Files work folder is refused: only the restore script and state.json go there.
 function Initialize-PDLog {
-    $script:PDLogPending = New-Object System.Collections.Generic.List[string]
-    $script:PDLogRotated = $false
-    if (Test-Path -LiteralPath $script:PDImeLogFolder -PathType Container) {
-        $script:PDLogPath         = Join-Path $script:PDImeLogFolder $script:PDLogFileName
-        $script:PDLogInWorkFolder = $false
-        $script:PDLogTrusted      = $true
+    param([ValidateSet('PlatformScript', 'Restore')][string]$Mode = 'PlatformScript')
+    $script:PDLogPath = $null
+    $script:PDLogWritable = $false
+    $script:PDLogNote = 'no working directory stamped'
+
+    $workingDirectory = [string]$script:PDWorkingDirectory
+    if ([string]::IsNullOrWhiteSpace($workingDirectory)) { return }
+    if ($workingDirectory -cnotmatch $script:PDWorkingDirectoryPattern) {
+        $script:PDLogNote = 'the stamped working directory is not a plain local path'
+        return
+    }
+    $root = Join-Path $workingDirectory.TrimEnd('\') 'Logs\Config_Logs'
+    $work = $script:PDWorkFolder.TrimEnd('\') + '\'
+    if (($root + '\').StartsWith($work, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $script:PDLogNote = 'the stamped working directory is inside the keep-awake work folder'
+        return
+    }
+
+    if ($Mode -eq 'Restore') {
+        $name = "PowerDeploy-EspKeepAwake_Restore._Log_$(Get-Date -Format 'yyyyMMdd').log"
     } else {
-        $script:PDLogPath         = Join-Path (Join-Path $script:PDWorkFolder 'Logs') $script:PDLogFileName
-        $script:PDLogInWorkFolder = $true
-        $script:PDLogTrusted      = $false
+        $name = "PowerDeploy-EspKeepAwake_PlatformScript._Log_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    }
+    $script:PDLogPath = Join-Path $root $name
+    $script:PDLogWritable = $true
+    $script:PDLogNote = ''
+}
+
+# True when the working directory, Logs, Config_Logs or the log file itself is a junction or symbolic
+# link. SYSTEM writes this log (every 10 minutes for the restore task); a link planted in that path
+# could send the write somewhere else, so logging stops instead.
+function Test-PDLogPathHasLink {
+    $workingDirectory = ([string]$script:PDWorkingDirectory).TrimEnd('\')
+    $logs = Join-Path $workingDirectory 'Logs'
+    $configLogs = Join-Path $logs 'Config_Logs'
+    foreach ($path in @($workingDirectory, $logs, $configLogs, $script:PDLogPath)) {
+        $item = Get-PDFileSystemInfo -Path $path
+        if (($null -ne $item) -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { return $true }
+    }
+    return $false
+}
+
+# Says where this run logs, or why there is no log file.
+function Write-PDLogTargetLine {
+    if ($script:PDLogWritable) {
+        Write-Log "Log file: $($script:PDLogPath)"
+    } else {
+        Write-Log "No log file for this run ($($script:PDLogNote)); console output only." 'WARNING'
     }
 }
 
-function Enable-PDWorkFolderLog {
-    if (-not $script:PDLogInWorkFolder) { return }
-    $script:PDLogTrusted = $true
-    if ($null -ne $script:PDLogPending) {
-        foreach ($line in @($script:PDLogPending)) { Write-PDLogFileLine -Line $line }
-        $script:PDLogPending.Clear()
-    }
-}
-
-function Disable-PDWorkFolderLog {
-    if ($script:PDLogInWorkFolder) { $script:PDLogTrusted = $false }
-}
-
-function Write-PDLogFileLine {
-    param([string]$Line)
-    try {
-        $dir = Split-Path -Parent $script:PDLogPath
-        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-            # Never create the Intune log folder, and never re-create the work folder.
-            if (-not $script:PDLogInWorkFolder) { return }
-            if (-not (Test-Path -LiteralPath $script:PDWorkFolder -PathType Container)) { return }
-            [void][System.IO.Directory]::CreateDirectory($dir)
-        }
-        if (-not $script:PDLogRotated) {
-            $script:PDLogRotated = $true
-            $existing = New-Object System.IO.FileInfo -ArgumentList $script:PDLogPath
-            if ($existing.Exists -and ($existing.Length -gt $script:PDLogMaxBytes)) {
-                $old = [System.IO.Path]::ChangeExtension($script:PDLogPath, $null).TrimEnd('.') + '-1.log'
-                if (Test-Path -LiteralPath $old -PathType Leaf) { [System.IO.File]::Delete($old) }
-                [System.IO.File]::Move($script:PDLogPath, $old)
-            }
-        }
-        # Retry an atomic append so a transient AV/EDR file lock cannot throw.
-        for ($attempt = 1; $attempt -le 5; $attempt++) {
-            try {
-                [System.IO.File]::AppendAllText($script:PDLogPath, $Line + [Environment]::NewLine, [System.Text.Encoding]::Default)
-                break
-            } catch {
-                if ($attempt -eq 5) { break }
-                Start-Sleep -Milliseconds 40
-            }
-        }
-    } catch { }
-}
-
+# Same shape as the other PowerDeploy endpoint scripts. A log file that cannot be written never stops
+# the script: the console output continues.
 function Write-Log {
     param(
         [string]$Message,
@@ -237,11 +238,38 @@ function Write-Log {
         default   { Write-Host $logEntry }
     }
 
-    if (-not $script:PDLogTrusted) {
-        if ($null -ne $script:PDLogPending) { [void]$script:PDLogPending.Add($logEntry) }
+    if (-not $script:PDLogWritable) { return }
+
+    try {
+        if (Test-PDLogPathHasLink) { throw (New-Object System.InvalidOperationException 'a junction or symbolic link is in the log path') }
+        $logDir = Split-Path $script:PDLogPath -Parent
+        if (-not (Test-Path -LiteralPath $logDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null
+            if (-not (Test-Path -LiteralPath $logDir -PathType Container)) { throw (New-Object System.IO.IOException 'the log folder could not be created') }
+            if (Test-PDLogPathHasLink) { throw (New-Object System.InvalidOperationException 'a junction or symbolic link is in the log path') }
+        }
+    } catch {
+        $script:PDLogWritable = $false
+        Write-Host "[$timestamp] [WARNING] The log folder cannot be used ($($_.Exception.Message)); continuing without a log file." -ForegroundColor Yellow
         return
     }
-    Write-PDLogFileLine -Line $logEntry
+
+    # Resilient log write: retry an atomic append so a transient AV/EDR file lock (Defender,
+    # CrowdStrike, etc.) cannot throw. Encoding::Default (system ANSI) matches the other PowerDeploy
+    # endpoint logs.
+    for ($logAttempt = 1; $logAttempt -le 5; $logAttempt++) {
+        try {
+            [System.IO.File]::AppendAllText($script:PDLogPath, $logEntry + [Environment]::NewLine, [System.Text.Encoding]::Default)
+            break
+        } catch {
+            if ($logAttempt -eq 5) {
+                $script:PDLogWritable = $false
+                Write-Host "[$timestamp] [WARNING] The log file could not be written; continuing without a log file." -ForegroundColor Yellow
+                break
+            }
+            Start-Sleep -Milliseconds 40
+        }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -959,7 +987,6 @@ function Invoke-PDEspBestEffortCleanup {
     # The folder goes only once the task is confirmed gone; otherwise it stays (strict ACL) and the
     # task, if it still exists, retries this cleanup.
     if (Remove-PDRestoreTaskConfirmed) {
-        Disable-PDWorkFolderLog
         try {
             if ($null -ne (Get-PDFileSystemInfo -Path $script:PDWorkFolder)) {
                 Remove-PDWorkFolder
@@ -997,7 +1024,6 @@ function Remove-PDEspArtifacts {
     if (-not (Remove-PDRestoreTaskConfirmed)) { return 1 }
 
     Write-Log "Removing the work folder (state.json and the restore script with it)."
-    Disable-PDWorkFolderLog
     try {
         Remove-PDWorkFolder
     } catch {
@@ -1113,8 +1139,8 @@ function Invoke-PDEspRestore {
 # Entry point of Restore-EspKeepAwake.ps1.
 function Invoke-PDEspRestoreRun {
     param([switch]$Force)
-    if (Test-PDWorkFolderSecure) { Enable-PDWorkFolderLog }
     Write-Log "===== ESP keep-awake restore check | START ====="
+    Write-PDLogTargetLine
     if (-not (Test-PDIsElevated)) {
         Write-Log "Administrator rights (or SYSTEM) are required. Nothing was changed." 'ERROR'
         return 1
@@ -1132,8 +1158,8 @@ function Invoke-PDEspRestoreRun {
 # platform script and the restore script share one source.
 function Get-PDRestoreFunctionNames {
     return @(
-        'Initialize-PDEspConstants', 'Initialize-PDLog', 'Enable-PDWorkFolderLog', 'Disable-PDWorkFolderLog',
-        'Write-PDLogFileLine', 'Write-Log', 'Test-PDIsElevated', 'Get-PDUtcNow', 'Test-PDGuid',
+        'Initialize-PDEspConstants', 'Initialize-PDLog', 'Test-PDLogPathHasLink', 'Write-PDLogTargetLine', 'Write-Log',
+        'Test-PDIsElevated', 'Get-PDUtcNow', 'Test-PDGuid',
         'ConvertTo-PDInt64OrNull', 'ConvertTo-PDIsoUtc', 'ConvertTo-PDUtcDate', 'Test-PDRealUserName',
         'Invoke-PDPowerCfg', 'Get-PDFirstSyncInfo', 'Get-PDInteractiveUserName', 'Test-PDTaskNotFoundError',
         'Get-PDRestoreTaskLookup', 'Get-PDRestoreTaskState', 'Get-PDRestoreTask', 'Unregister-PDRestoreTask',
@@ -1148,6 +1174,11 @@ function Get-PDRestoreFunctionNames {
 
 function Get-PDRestoreScriptText {
     $nl = "`r`n"
+    # The same working directory as this script, for the same log folder. Only a plain local path is
+    # baked in (anything else means console only), as an escaped single-quoted literal.
+    $workingDirectory = [string]$script:PDWorkingDirectory
+    if ($workingDirectory -cnotmatch $script:PDWorkingDirectoryPattern) { $workingDirectory = '' }
+    $workingDirectoryLiteral = "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($workingDirectory) + "'"
     $lines = @(
         '# Restore-EspKeepAwake.ps1 - written by the PowerDeploy ESP keep-awake Intune Platform Script.'
         '# Run every 10 minutes and at startup by the scheduled task \PowerDeploy\ESP Keep-Awake Restore (SYSTEM).'
@@ -1159,6 +1190,9 @@ function Get-PDRestoreScriptText {
         'Set-StrictMode -Off'
         '$ErrorActionPreference = ''Continue'''
         ''
+        '# PowerDeploy working directory: the log goes to <it>\Logs\Config_Logs (one file per day).'
+        ('$PDWorkingDirectory = ' + $workingDirectoryLiteral)
+        ''
     )
     foreach ($name in (Get-PDRestoreFunctionNames)) {
         $command = Get-Command -Name $name -CommandType Function -ErrorAction Stop
@@ -1166,7 +1200,7 @@ function Get-PDRestoreScriptText {
         $lines += ''
     }
     $lines += 'Initialize-PDEspConstants'
-    $lines += 'Initialize-PDLog'
+    $lines += 'Initialize-PDLog -Mode Restore'
     $lines += '$PDRestoreExitCode = Invoke-PDEspRestoreRun -Force:$Force'
     $lines += 'exit $PDRestoreExitCode'
     $text = ($lines -join $nl) + $nl
@@ -1247,7 +1281,6 @@ function Undo-PDEspApply {
     # The folder (restore script and state.json) stays unless the task is confirmed gone: a task
     # that survives the undo can then still run the restore script and finish the job.
     if (Remove-PDRestoreTaskConfirmed) {
-        Disable-PDWorkFolderLog
         try {
             if ($null -ne (Get-PDFileSystemInfo -Path $script:PDWorkFolder)) {
                 Remove-PDWorkFolder
@@ -1352,7 +1385,6 @@ function Invoke-PDEspApply {
         Write-Log "STEP 3: Work folder (SYSTEM + Administrators only), restore script, state.json"
         Write-Log "---------------------------------"
         if (-not (Initialize-PDSecureWorkFolder)) { throw "The work folder could not be created and locked to SYSTEM + Administrators." }
-        Enable-PDWorkFolderLog
 
         $restoreText = Get-PDRestoreScriptText
         $parseErrors = $null
@@ -1393,7 +1425,6 @@ function Invoke-PDEspRemove {
     Write-Log "-Remove: restoring the original plan and cleaning up now."
     $restorePath = Join-Path $script:PDWorkFolder $script:PDRestoreScriptName
     if ((Test-PDWorkFolderSecure) -and ($null -ne (Get-PDFileSystemInfo -Path $restorePath))) {
-        Enable-PDWorkFolderLog
         $null = Invoke-PDEspRestore -Force
     } else {
         Write-Log "No correctly secured keep-awake folder with a restore script was found. Cleaning up without it."
@@ -1425,6 +1456,7 @@ function Invoke-PDEspKeepAwakeMain {
     Write-Log ""
     Write-Log "===== PowerDeploy ESP keep-awake | START | $mode ====="
     Write-Log "Deploy mode: $($script:PDDeployModeSafe) | Source commit: $($script:PDSourceCommitSafe) | Run as: $context | 64-bit process: $([Environment]::Is64BitProcess)"
+    Write-PDLogTargetLine
 
     if ($script:PDStamped -ne $true) {
         Write-Log "This is the unstamped template: running with the default limits." 'WARNING'
@@ -1457,7 +1489,7 @@ function Invoke-PDEspKeepAwakeMain {
 ##########
 
 Initialize-PDEspConstants
-Initialize-PDLog
+Initialize-PDLog -Mode PlatformScript
 $PDExitCode = Invoke-PDEspKeepAwakeMain -Remove:$Remove -Force:$Force
 # Fail-safe: only a single integer is a valid result.
 if ($PDExitCode -isnot [int]) { $PDExitCode = 1 }

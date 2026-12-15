@@ -813,7 +813,8 @@ Function OrgRegistryPlatformScript {
 ##########################################################################
 # Stamps Templates\EspKeepAwake-PlatformScript_TEMPLATE.ps1: keeps a device awake during Autopilot
 # account setup (Modern Standby drops the network and app installs fail), then restores the
-# original power plan. Nothing secret is stamped: deploy mode, source commit and two numeric limits.
+# original power plan. Nothing secret is stamped: deploy mode, source commit, the working directory
+# (-TargetWorkingDirectory; the device logs to <it>\Logs\Config_Logs) and two numeric limits.
 #
 # Same pattern as OrgRegistryPlatformScript: every stamp marker exactly once, the result must parse
 # and every stamped value must come back exactly, the SAVED file is read back and checked again
@@ -868,6 +869,10 @@ Function EspKeepAwakePlatformScript {
     if ($DeployMode -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]*\z') { Stop-EspKeepAwakeGeneration "DeployMode is missing or has unexpected characters." }
     if (($KeepAwakeHours -lt 1) -or ($KeepAwakeHours -gt 168)) { Stop-EspKeepAwakeGeneration "KeepAwakeHours must be 1 to 168 (got $KeepAwakeHours)." }
     if (($MaxDays -lt 1) -or ($MaxDays -gt 365)) { Stop-EspKeepAwakeGeneration "MaxDays must be 1 to 365 (got $MaxDays)." }
+    # The script's working directory (this script's -TargetWorkingDirectory, as for
+    # OrgRegistryPlatformScript): the device logs to <it>\Logs\Config_Logs. Stamped into a literal and a
+    # path, so only plain local-path characters are allowed.
+    if ([string]::IsNullOrWhiteSpace($TargetWorkingDirectory) -or ($TargetWorkingDirectory -cnotmatch '^[A-Za-z]:\\[A-Za-z0-9 ._\\()-]*\z')) { Stop-EspKeepAwakeGeneration "TargetWorkingDirectory must be a local path such as C:\ProgramData\PowerDeploy--<MODE>." }
     if (-not (Test-Path -LiteralPath $TemplatePath)) { Stop-EspKeepAwakeGeneration "Template not found: $TemplatePath" }
     if (-not (Test-Path -LiteralPath $HelpersPath))  { Stop-EspKeepAwakeGeneration "Helpers not found: $HelpersPath" }
 
@@ -883,6 +888,7 @@ Function EspKeepAwakePlatformScript {
     Write-Log "Source commit:  $SourceCommit"
     Write-Log "KeepAwakeHours: $KeepAwakeHours"
     Write-Log "MaxDays:        $MaxDays"
+    Write-Log "Working dir:    $TargetWorkingDirectory (device log: <it>\Logs\Config_Logs)"
     Write-Log ""
 
     function ConvertTo-EspQuotedLiteral {
@@ -900,11 +906,12 @@ Function EspKeepAwakePlatformScript {
     )
 
     $StampLines = @(
-        '$PDStamped        = $true'
-        ('$PDDeployMode     = ' + (ConvertTo-EspQuotedLiteral $DeployMode))
-        ('$PDSourceCommit   = ' + (ConvertTo-EspQuotedLiteral $SourceCommit))
-        ('$PDKeepAwakeHours = ' + [string]$KeepAwakeHours)
-        ('$PDMaxDays        = ' + [string]$MaxDays)
+        '$PDStamped          = $true'
+        ('$PDDeployMode       = ' + (ConvertTo-EspQuotedLiteral $DeployMode))
+        ('$PDSourceCommit     = ' + (ConvertTo-EspQuotedLiteral $SourceCommit))
+        ('$PDWorkingDirectory = ' + (ConvertTo-EspQuotedLiteral $TargetWorkingDirectory))
+        ('$PDKeepAwakeHours   = ' + [string]$KeepAwakeHours)
+        ('$PDMaxDays          = ' + [string]$MaxDays)
     )
 
     $Template = [System.IO.File]::ReadAllText($TemplatePath)
@@ -930,6 +937,7 @@ Function EspKeepAwakePlatformScript {
         '$PDStamped'        = $true
         '$PDDeployMode'     = $DeployMode
         '$PDSourceCommit'   = $SourceCommit
+        '$PDWorkingDirectory' = $TargetWorkingDirectory
         '$PDKeepAwakeHours' = $KeepAwakeHours
         '$PDMaxDays'        = $MaxDays
     }

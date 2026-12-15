@@ -122,19 +122,27 @@ $script:TemplateFunctionNames = @($script:TemplateFunctions | ForEach-Object { $
 function Reset-PDTestConstants {
     Initialize-PDEspConstants
     $script:PDWorkFolder   = Join-Path $script:TempRoot ('work-' + [guid]::NewGuid().ToString('N'))
-    $script:PDImeLogFolder = Join-Path $script:TempRoot 'no-ime-logs'
     $script:PDPowerCfgPath = Join-Path $script:TempRoot 'no-such-powercfg.exe'
+    # Unstamped (no log file) unless a case stamps a temp working directory. Never C:\ProgramData.
+    $script:PDWorkingDirectory = ''
+    $script:PDLogWritable = $false
+    $script:PDLogPath = $null
 }
 Reset-PDTestConstants
 $script:RealConstants = & {
     Initialize-PDEspConstants
-    [pscustomobject]@{ WorkFolder = $script:PDWorkFolder; PowerCfg = $script:PDPowerCfgPath; PowerShell = $script:PDPowerShellPath; Settings = $script:PDKeepAwakeSettings; ImeLogs = $script:PDImeLogFolder }
+    [pscustomobject]@{ WorkFolder = $script:PDWorkFolder; PowerCfg = $script:PDPowerCfgPath; PowerShell = $script:PDPowerShellPath; Settings = $script:PDKeepAwakeSettings }
 }
 Reset-PDTestConstants
 
 # Captured BEFORE any fake replaces a function: the restore script text exactly as shipped, and the
 # real logging function.
 $script:RestoreText = Get-PDRestoreScriptText
+# The same, with a temp working directory baked in (so the restore script logs there).
+$script:RestoreWorkingDirectory = Join-Path $script:TempRoot 'restore-wd'
+$script:PDWorkingDirectory = $script:RestoreWorkingDirectory
+$script:RestoreTextWithLog = Get-PDRestoreScriptText
+$script:PDWorkingDirectory = ''
 $script:RealWriteLog = (Get-Command Write-Log -CommandType Function).ScriptBlock
 
 # ---------------------------------------------------------------------------
@@ -323,13 +331,16 @@ function Assert-PDTaskAndFolderKept {
 }
 
 function Invoke-PDGenerator {
-    param([Parameter(Mandatory = $true)][hashtable]$FunctionParams)
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$FunctionParams,
+        [string]$WorkingDirectory = (Join-Path $script:TempRoot 'wd')
+    )
     $ErrorActionPreference = 'Continue'
     $outDir = Join-Path $script:TempRoot ('out-' + [guid]::NewGuid().ToString('N'))
     $params = @{} + $FunctionParams
     if (-not $params.ContainsKey('OutputDirectory')) { $params['OutputDirectory'] = $outDir }
     $global:LASTEXITCODE = 0
-    $all = @(& $generatorPath -DesiredFunction 'EspKeepAwakePlatformScript' -RepoURL 'github.com/example/none' -RepoNickName 'PowerDeploy-Repo' -RepoBranch 'dev' -TargetWorkingDirectory 'C:\ProgramData\PowerDeploy--TEST' -FunctionParams $params *>&1)
+    $all = @(& $generatorPath -DesiredFunction 'EspKeepAwakePlatformScript' -RepoURL 'github.com/example/none' -RepoNickName 'PowerDeploy-Repo' -RepoBranch 'dev' -TargetWorkingDirectory $WorkingDirectory -FunctionParams $params *>&1)
     $exit = $global:LASTEXITCODE
     $result = $all | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
     $text = @($all | Where-Object { $_ -isnot [hashtable] } | ForEach-Object { [string]$_ })
@@ -396,7 +407,7 @@ Add-TestCase 'S2' 'constants: verified power setting GUIDs, paths, names' {
     Assert-True ($c.WorkFolder -notlike '*(x86)*') 'the native Program Files, not (x86)'
     Assert-Equal "$env:SystemRoot\System32\powercfg.exe" $c.PowerCfg 'absolute powercfg path'
     Assert-Equal "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" $c.PowerShell 'Windows PowerShell path'
-    Assert-Like '*\Microsoft\IntuneManagementExtension\Logs' $c.ImeLogs 'IME log folder'
+
     Reset-PDTestConstants
     Assert-Equal '9d1f3c5e-7a2b-4e6d-8c0f-1b3a5d7e9f20' $script:PDTempSchemeGuid 'temp GUID'
     Assert-Equal 'PowerDeploy ESP Keep-Awake' $script:PDTempSchemeName 'temp name'
@@ -404,7 +415,7 @@ Add-TestCase 'S2' 'constants: verified power setting GUIDs, paths, names' {
     Assert-Equal 'ESP Keep-Awake Restore' $script:PDTaskName 'task name'
     Assert-Equal 'Restore-EspKeepAwake.ps1' $script:PDRestoreScriptName 'restore script name'
     Assert-Equal 'state.json' $script:PDStateFileName 'state file name'
-    Assert-Equal 'PowerDeploy-EspKeepAwake.log' $script:PDLogFileName 'log file name'
+
 }
 
 Add-TestCase 'S3' 'public voice: no first person in any logged text' {
@@ -442,7 +453,7 @@ Add-TestCase 'RT1' 'restore script: parses, self-contained, only restore functio
     foreach ($applyOnly in @('Invoke-PDEspApply', 'Set-PDKeepAwakeScheme', 'Register-PDRestoreTask', 'New-PDRestoreTaskDefinition', 'Initialize-PDSecureWorkFolder', 'Invoke-PDEspKeepAwakeMain', 'Get-PDRestoreScriptText')) {
         Assert-True ($defined -cnotcontains $applyOnly) "$applyOnly is not in the restore script"
     }
-    foreach ($baked in @('9d1f3c5e-7a2b-4e6d-8c0f-1b3a5d7e9f20', '381b4222-f694-41f0-9685-ff5bb260df2e', "'ESP Keep-Awake Restore'", "'\PowerDeploy\'", "'PowerDeploy-EspKeepAwake'", "'state.json'")) {
+    foreach ($baked in @('9d1f3c5e-7a2b-4e6d-8c0f-1b3a5d7e9f20', '381b4222-f694-41f0-9685-ff5bb260df2e', "'ESP Keep-Awake Restore'", "'\PowerDeploy\'", "'PowerDeploy-EspKeepAwake'", "'state.json'", "`$PDWorkingDirectory = ''", 'Initialize-PDLog -Mode Restore')) {
         Assert-True ($text.Contains($baked)) "$baked is baked in"
     }
     Assert-True ($text.TrimEnd().EndsWith('exit $PDRestoreExitCode')) 'ends with the exit code'
@@ -450,13 +461,51 @@ Add-TestCase 'RT1' 'restore script: parses, self-contained, only restore functio
     Assert-True ($text -notmatch 'Fake') 'no test fake leaked into the restore text'
 }
 
-Add-TestCase 'RT2' 'restore script as a file under Windows PowerShell 5.1, not elevated: refuses, exit 1' {
+Add-TestCase 'RT2' 'restore script as a file under Windows PowerShell 5.1, not elevated: refuses, exit 1, appends to the daily log' {
     if ($script:IsElevated) { Skip-TestCase 'elevated session: the restore script would act on this device' }
     $path = Join-Path $script:TempRoot 'Restore-EspKeepAwake.ps1'
-    [System.IO.File]::WriteAllText($path, $script:RestoreText, (New-Object System.Text.UTF8Encoding($true)))
-    $out = @(& $script:WinPS64 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path 2>&1 | ForEach-Object { [string]$_ })
-    Assert-Equal 1 $LASTEXITCODE ("exit code: " + ($out -join ' | '))
-    Assert-True (@($out | Where-Object { $_ -like '*Administrator rights (or SYSTEM) are required*' }).Count -eq 1) ("message: " + ($out -join ' | '))
+    [System.IO.File]::WriteAllText($path, $script:RestoreTextWithLog, (New-Object System.Text.UTF8Encoding($true)))
+    $logDir = Join-Path $script:RestoreWorkingDirectory 'Logs\Config_Logs'
+    $days = @()
+    for ($run = 1; $run -le 2; $run++) {
+        $days += (Get-Date -Format 'yyyyMMdd')
+        $out = @(& $script:WinPS64 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path 2>&1 | ForEach-Object { [string]$_ })
+        Assert-Equal 1 $LASTEXITCODE ("run $run exit code: " + ($out -join ' | '))
+        Assert-True (@($out | Where-Object { $_ -like '*Administrator rights (or SYSTEM) are required*' }).Count -eq 1) ("run $run message: " + ($out -join ' | '))
+        Assert-True (@($out | Where-Object { $_ -like '*Log file: *PowerDeploy-EspKeepAwake_Restore._Log_*' }).Count -eq 1) "run $run names its log file"
+    }
+    $files = @(Get-ChildItem -LiteralPath $logDir -File)
+    foreach ($f in $files) { Assert-True ($f.Name -cmatch '^PowerDeploy-EspKeepAwake_Restore\._Log_\d{8}\.log$') "daily restore log name: $($f.Name)" }
+    if ($days[0] -eq $days[1]) {
+        Assert-Equal 1 $files.Count 'both runs share one file per day'
+        Assert-Equal "PowerDeploy-EspKeepAwake_Restore._Log_$($days[0]).log" $files[0].Name 'named for the day'
+        $text = [System.IO.File]::ReadAllText($files[0].FullName)
+        Assert-Equal 2 ([regex]::Matches($text, 'restore check \| START')).Count 'the second run appended'
+    }
+}
+
+Add-TestCase 'RT3' 'restore script: the working directory is baked in only as a plain local path' {
+    try {
+        foreach ($case in @(
+            @{ Value = (Join-Path $script:TempRoot 'rt3-wd'); Want = (Join-Path $script:TempRoot 'rt3-wd') },
+            @{ Value = "C:\x';Start-Process calc;'"; Want = '' },
+            @{ Value = "C:\PowerDeploy`n"; Want = '' },
+            @{ Value = '\\server\share\PowerDeploy'; Want = '' },
+            @{ Value = 'relative\path'; Want = '' },
+            @{ Value = ''; Want = '' }
+        )) {
+            $script:PDWorkingDirectory = $case.Value
+            $text = Get-PDRestoreScriptText
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errors)
+            Assert-Equal 0 @($errors).Count "parses for '$($case.Value)'"
+            $assign = @($ast.EndBlock.Statements | Where-Object { ($_ -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($_.Left.Extent.Text -ceq '$PDWorkingDirectory') })
+            Assert-Equal 1 $assign.Count 'assigned once at script level'
+            Assert-Equal $case.Want $assign[0].Right.Expression.Value "baked value for '$($case.Value)'"
+        }
+    } finally {
+        $script:PDWorkingDirectory = ''
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -767,40 +816,135 @@ Add-TestCase 'H8' 'task definition (built, never registered): SYSTEM, startup + 
     Assert-True (-not (Test-PDRestoreTaskShape -Task $null)) 'null'
 }
 
-Add-TestCase 'H9' 'log: Intune log folder, or the work folder only once it is locked down; never re-creates it' {
-    Reset-PDTestConstants
-    $real = $script:RealWriteLog
-    # Intune log folder present.
-    $script:PDImeLogFolder = Join-Path $script:TempRoot ('ime-' + [guid]::NewGuid().ToString('N'))
-    [void][System.IO.Directory]::CreateDirectory($script:PDImeLogFolder)
-    Initialize-PDLog
-    & $real -Message 'line one' 6>$null
-    $imeLog = Join-Path $script:PDImeLogFolder 'PowerDeploy-EspKeepAwake.log'
-    Assert-Like '*`[INFO`] line one*' ([System.IO.File]::ReadAllText($imeLog)) 'written to the Intune log folder'
+# Runs $Body with the shipped Write-Log in place of the test stub (child scope only).
+function Invoke-PDWithRealLog {
+    param([Parameter(Mandatory = $true)][scriptblock]$Body)
+    & {
+        . ([scriptblock]::Create('function Write-Log {' + $script:RealWriteLog.ToString() + '}'))
+        & $Body
+    } 6>$null
+}
 
-    # Rotation above the size limit.
-    $script:PDLogMaxBytes = 10
-    Initialize-PDLog
-    & $real -Message 'line two' 6>$null
-    Assert-True (Test-Path -LiteralPath (Join-Path $script:PDImeLogFolder 'PowerDeploy-EspKeepAwake-1.log')) 'rotated'
-    Assert-True ([System.IO.File]::ReadAllText($imeLog) -notlike '*line one*') 'new file after rotation'
-
-    # No Intune log folder: held in memory until the work folder is confirmed.
+Add-TestCase 'L1' 'log (stamped): <working directory>\Logs\Config_Logs; one file per apply run, one daily file appended by restore runs' {
     Reset-PDTestConstants
-    Initialize-PDLog
-    & $real -Message 'before' 6>$null
-    $workLog = Join-Path $script:PDWorkFolder 'Logs\PowerDeploy-EspKeepAwake.log'
-    Assert-True (-not (Test-Path -LiteralPath $script:PDWorkFolder)) 'nothing created before the folder is confirmed'
-    [void][System.IO.Directory]::CreateDirectory($script:PDWorkFolder)
-    Enable-PDWorkFolderLog
-    & $real -Message 'after' 6>$null
-    $text = [System.IO.File]::ReadAllText($workLog)
-    Assert-True (($text -like '*before*') -and ($text -like '*after*')) 'held lines flushed, then appended'
-    Disable-PDWorkFolderLog
-    Remove-PDPathNoFollow -Path $script:PDWorkFolder
-    Enable-PDWorkFolderLog
-    & $real -Message 'after removal' 6>$null
-    Assert-True (-not (Test-Path -LiteralPath $script:PDWorkFolder)) 'the work folder is never re-created by logging'
+    $wd = Join-Path $script:TempRoot ('wd-' + [guid]::NewGuid().ToString('N'))
+    $script:PDWorkingDirectory = $wd
+    $logDir = Join-Path $wd 'Logs\Config_Logs'
+
+    Initialize-PDLog -Mode PlatformScript
+    Assert-True $script:PDLogWritable 'writable'
+    Assert-True ($script:PDLogPath -cmatch ('^' + [regex]::Escape($logDir) + '\\PowerDeploy-EspKeepAwake_PlatformScript\._Log_\d{8}_\d{6}\.log$')) "platform script log path: $($script:PDLogPath)"
+    Assert-True (-not (Test-Path -LiteralPath $logDir)) 'nothing created before the first line'
+    Invoke-PDWithRealLog { Write-Log 'apply line' }
+    Assert-Like '*`[INFO`] apply line*' ([System.IO.File]::ReadAllText($script:PDLogPath)) 'written; folder created'
+
+    $day = Get-Date -Format 'yyyyMMdd'
+    Initialize-PDLog -Mode Restore
+    Assert-Equal (Join-Path $logDir "PowerDeploy-EspKeepAwake_Restore._Log_$day.log") $script:PDLogPath 'restore log path (daily)'
+    Invoke-PDWithRealLog { Write-Log 'restore run one' }
+    Initialize-PDLog -Mode Restore
+    Invoke-PDWithRealLog { Write-Log 'restore run two' }
+    $text = [System.IO.File]::ReadAllText($script:PDLogPath)
+    Assert-True (($text -like '*restore run one*') -and ($text -like '*restore run two*')) 'the second run appended to the same daily file'
+    Assert-Equal 2 @(Get-ChildItem -LiteralPath $logDir -File).Count 'one apply file + one daily restore file'
+
+    # A trailing backslash on the working directory gives the same folder.
+    $script:PDWorkingDirectory = $wd + '\'
+    Initialize-PDLog -Mode Restore
+    Assert-Equal (Join-Path $logDir "PowerDeploy-EspKeepAwake_Restore._Log_$day.log") $script:PDLogPath 'trailing backslash'
+    Reset-PDTestConstants
+}
+
+Add-TestCase 'L2' 'log (unstamped or unusable working directory): no log file, console only' {
+    Reset-PDTestConstants
+    foreach ($case in @(
+        @{ Value = ''; Note = 'no working directory stamped' },
+        @{ Value = "C:\PowerDeploy`n"; Note = 'not a plain local path' },
+        @{ Value = 'relative\wd'; Note = 'not a plain local path' },
+        @{ Value = '\\server\share\wd'; Note = 'not a plain local path' },
+        @{ Value = "C:\a'b"; Note = 'not a plain local path' },
+        @{ Value = $script:PDWorkFolder; Note = 'inside the keep-awake work folder' },
+        @{ Value = (Join-Path $script:PDWorkFolder 'sub'); Note = 'inside the keep-awake work folder' }
+    )) {
+        $script:PDWorkingDirectory = $case.Value
+        Initialize-PDLog -Mode PlatformScript
+        Assert-True (-not $script:PDLogWritable) "'$($case.Value)': no log file"
+        Assert-Like "*$($case.Note)*" $script:PDLogNote "'$($case.Value)': reason"
+        $out = @(& { . ([scriptblock]::Create('function Write-Log {' + $script:RealWriteLog.ToString() + '}')); Write-PDLogTargetLine; Write-Log 'console only' } 6>&1 | ForEach-Object { [string]$_ })
+        Assert-True (@($out | Where-Object { $_ -like '*No log file for this run*' }).Count -eq 1) "'$($case.Value)': says so on the console"
+        Assert-True (@($out | Where-Object { $_ -like '*console only*' }).Count -ge 1) "'$($case.Value)': console output continues"
+    }
+    Assert-True (-not (Test-Path -LiteralPath $script:PDWorkFolder)) 'nothing created in the work folder'
+    Reset-PDTestConstants
+}
+
+Add-TestCase 'L3' 'log: an unwritable log folder or a link in the log path never stops the run; nothing written through the link' {
+    Reset-PDTestConstants
+    # Config_Logs exists as a FILE, so the folder cannot be created.
+    $wd = Join-Path $script:TempRoot ('wd-' + [guid]::NewGuid().ToString('N'))
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $wd 'Logs'))
+    [System.IO.File]::WriteAllText((Join-Path $wd 'Logs\Config_Logs'), 'not a folder')
+    $script:PDWorkingDirectory = $wd
+    Initialize-PDLog -Mode PlatformScript
+    $out = @(& { . ([scriptblock]::Create('function Write-Log {' + $script:RealWriteLog.ToString() + '}')); Write-Log 'first'; Write-Log 'second' } 6>&1 | ForEach-Object { [string]$_ })
+    Assert-True (@($out | Where-Object { $_ -like '*log folder cannot be used*continuing without a log file*' }).Count -eq 1) ("one warning: " + ($out -join ' | '))
+    Assert-True (@($out | Where-Object { $_ -like '*second*' }).Count -eq 1) 'console output continues'
+    Assert-True (-not $script:PDLogWritable) 'file logging off for the rest of the run'
+
+    # Logs is a junction to another folder: nothing is created or written through it.
+    $target = Join-Path $script:TempRoot ('l3-target-' + [guid]::NewGuid().ToString('N'))
+    [void][System.IO.Directory]::CreateDirectory($target)
+    $wd2 = Join-Path $script:TempRoot ('wd-' + [guid]::NewGuid().ToString('N'))
+    [void][System.IO.Directory]::CreateDirectory($wd2)
+    New-Item -ItemType Junction -Path (Join-Path $wd2 'Logs') -Target $target | Out-Null
+    $script:PDWorkingDirectory = $wd2
+    Initialize-PDLog -Mode Restore
+    $out = @(& { . ([scriptblock]::Create('function Write-Log {' + $script:RealWriteLog.ToString() + '}')); Write-Log 'through a link?' } 6>&1 | ForEach-Object { [string]$_ })
+    Assert-True (@($out | Where-Object { $_ -like '*junction or symbolic link*continuing without a log file*' }).Count -eq 1) ("link warning: " + ($out -join ' | '))
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $target -Force -Recurse).Count 'nothing created in the link target'
+
+    # The run itself is unaffected: an apply with the broken log folder still succeeds.
+    New-PDFakeDevice
+    $script:PDWorkingDirectory = $wd
+    Initialize-PDLog -Mode PlatformScript
+    $script:Fake.FirstSync = @(New-PDFirstSync)
+    $code = $null
+    Invoke-PDWithRealLog { $script:L3Code = Invoke-PDEspApply }
+    Assert-Equal 0 $script:L3Code 'apply exit code with an unwritable log folder'
+    Assert-Equal $script:Temp $script:Fake.Active 'applied'
+    Reset-PDTestConstants
+}
+
+Add-TestCase 'L4' 'log: apply and restore with the real log write nothing into the work folder but the restore script and state.json' {
+    New-PDFakeDevice -Extra @($script:Custom) -Active $script:Custom
+    $wd = Join-Path $script:TempRoot ('wd-' + [guid]::NewGuid().ToString('N'))
+    $script:PDWorkingDirectory = $wd
+    $script:Fake.FirstSync = @(New-PDFirstSync)
+    Initialize-PDLog -Mode PlatformScript
+    $applyLog = $script:PDLogPath
+    Invoke-PDWithRealLog { $script:L4Code = Invoke-PDEspApply }
+    Assert-Equal 0 $script:L4Code 'applied'
+    $inWork = @(Get-ChildItem -LiteralPath $script:PDWorkFolder -Force -Recurse | ForEach-Object { $_.FullName.Substring($script:PDWorkFolder.Length + 1) } | Sort-Object)
+    Assert-Equal 'Restore-EspKeepAwake.ps1,state.json' ($inWork -join ',') 'work folder holds only the restore script and state.json'
+    $applyText = [System.IO.File]::ReadAllText($applyLog)
+    Assert-True ($applyText -like '*Keep-awake applied*') 'apply logged to the platform script log'
+    $restoreScript = [System.IO.File]::ReadAllText((Join-Path $script:PDWorkFolder 'Restore-EspKeepAwake.ps1'))
+    Assert-True ($restoreScript.Contains("`$PDWorkingDirectory = '$wd'")) 'the restore script has the same working directory baked in'
+
+    Initialize-PDLog -Mode Restore
+    $restoreLog = $script:PDLogPath
+    $script:Fake.UserName = ''
+    Invoke-PDWithRealLog { $script:L4Code = Invoke-PDEspRestore }
+    Assert-Equal 0 $script:L4Code 'waiting run'
+    $inWork = @(Get-ChildItem -LiteralPath $script:PDWorkFolder -Force -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+    Assert-Equal 'Restore-EspKeepAwake.ps1,state.json' ($inWork -join ',') 'still only the two files after a restore check'
+    Invoke-PDWithRealLog { $script:L4Code = Invoke-PDEspRestore -Force }
+    Assert-Equal 0 $script:L4Code 'restored'
+    Assert-PDDeviceRestored -ExpectedActive $script:Custom -Why 'restore with the real log'
+    $restoreText = [System.IO.File]::ReadAllText($restoreLog)
+    Assert-True (($restoreText -like '*Keeping the device awake*') -and ($restoreText -like '*Keep-awake removed*')) 'both restore runs in the daily restore log'
+    Assert-True ($restoreText -like '*Removing the work folder*') 'logging continues while the work folder is removed'
+    Reset-PDTestConstants
 }
 
 # ---------------------------------------------------------------------------
@@ -1400,12 +1544,14 @@ Add-TestCase 'G1' 'generator: returns the org-registry-shaped hashtable; file na
     $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
     Assert-Equal 0 @($errors).Count 'parses'
 
-    $values = & ([scriptblock]::Create((Get-PDStampBlock -Content $content) + "`n" + 'return ,@($PDStamped, $PDDeployMode, $PDSourceCommit, $PDKeepAwakeHours, $PDMaxDays)'))
+    $values = & ([scriptblock]::Create((Get-PDStampBlock -Content $content) + "`n" + 'return ,@($PDStamped, $PDDeployMode, $PDSourceCommit, $PDKeepAwakeHours, $PDMaxDays, $PDWorkingDirectory)'))
     Assert-Equal $true $values[0] 'stamped'
     Assert-Equal 'PUBLIC-TESTING' $values[1] 'mode'
     Assert-Equal $commit $values[2] 'commit'
     Assert-Equal 8 $values[3] 'hours'
     Assert-Equal 30 $values[4] 'days'
+    Assert-Equal (Join-Path $script:TempRoot 'wd') $values[5] 'working directory = -TargetWorkingDirectory'
+    Assert-Equal 1 ([regex]::Matches($content, '(?m)^\$PDWorkingDirectory\s*=')).Count 'working directory assigned once'
     # Everything after the stamp block is the template, byte for byte.
     $template = [System.IO.File]::ReadAllText($templatePath)
     $tail = '#__PD_STAMP_END__'
@@ -1428,11 +1574,20 @@ Add-TestCase 'G2' 'generator: refuses bad input, nothing saved' {
         Assert-True ($null -eq $run.Result) "$($case.Why): nothing returned"
         Assert-True ((-not (Test-Path -LiteralPath $run.OutDir)) -or (@(Get-ChildItem -LiteralPath $run.OutDir).Count -eq 0)) "$($case.Why): no file"
     }
+    # The working directory (-TargetWorkingDirectory) is validated like OrgRegistryPlatformScript's.
+    foreach ($bad in @("$($script:TempRoot)\wd`n", 'relative\wd', '\\server\share\wd', "C:\a';exit 0;'", 'C:\wd"x', 'C:\wd$(x)')) {
+        $run = Invoke-PDGenerator -FunctionParams @{ DeployMode = 'PUBLIC-TESTING' } -WorkingDirectory $bad
+        $label = ($bad -replace "`n", '\n')
+        Assert-Equal 1 $run.Exit "working directory '$label': exit code"
+        Assert-True (@($run.Text | Where-Object { $_ -like '*TargetWorkingDirectory must be a local path*' }).Count -ge 1) "working directory '$label': reason"
+        Assert-True ($null -eq $run.Result) "working directory '$label': nothing returned"
+        Assert-True ((-not (Test-Path -LiteralPath $run.OutDir)) -or (@(Get-ChildItem -LiteralPath $run.OutDir).Count -eq 0)) "working directory '$label': no file"
+    }
     $run = Invoke-PDGenerator -FunctionParams @{ DeployMode = 'PRODUCTION'; KeepAwakeHours = 12; MaxDays = 14 }
     Assert-Equal 0 $run.Exit 'custom limits accepted'
     $content = [System.IO.File]::ReadAllText($run.Result.PlatformScript)
-    Assert-True ($content -cmatch '(?m)^\$PDKeepAwakeHours = 12\r?$') 'hours stamped'
-    Assert-True ($content -cmatch '(?m)^\$PDMaxDays        = 14\r?$') 'days stamped'
+    Assert-True ($content -cmatch '(?m)^\$PDKeepAwakeHours\s*=\s*12\r?$') 'hours stamped'
+    Assert-True ($content -cmatch '(?m)^\$PDMaxDays\s*=\s*14\r?$') 'days stamped'
 }
 
 Add-TestCase 'G3' 'scripts as files under Windows PowerShell 5.1, not elevated: refuse at the elevation check' {
@@ -1450,6 +1605,19 @@ Add-TestCase 'G3' 'scripts as files under Windows PowerShell 5.1, not elevated: 
         Assert-Equal 1 $LASTEXITCODE ("$label exit code: " + ($out -join ' | '))
         Assert-True (@($out | Where-Object { $_ -like '*Administrator rights (or SYSTEM) are required*Nothing was changed*' }).Count -eq 1) "$label message"
         Assert-Equal ([int]$case.Unstamped) @($out | Where-Object { $_ -like '*unstamped template*' }).Count "$label unstamped line"
+        if ($case.Unstamped) {
+            Assert-True (@($out | Where-Object { $_ -like '*No log file for this run (no working directory stamped)*' }).Count -eq 1) "${label}: no log file, says so"
+        } else {
+            Assert-True (@($out | Where-Object { $_ -like '*Log file: *\Logs\Config_Logs\PowerDeploy-EspKeepAwake_PlatformScript._Log_*' }).Count -eq 1) "${label}: names its log file"
+        }
+    }
+    # The stamped runs logged under <stamped working directory>\Logs\Config_Logs (one file per run;
+    # runs within the same second share a name and append).
+    $logs = @(Get-ChildItem -LiteralPath (Join-Path $script:TempRoot 'wd\Logs\Config_Logs') -File -Filter 'PowerDeploy-EspKeepAwake_PlatformScript._Log_*.log')
+    Assert-True ($logs.Count -ge 1) 'platform script log files exist'
+    foreach ($log in $logs) {
+        Assert-True ($log.Name -cmatch '^PowerDeploy-EspKeepAwake_PlatformScript\._Log_\d{8}_\d{6}\.log$') "name: $($log.Name)"
+        Assert-Like '*Administrator rights (or SYSTEM) are required*' ([System.IO.File]::ReadAllText($log.FullName)) "content: $($log.Name)"
     }
 }
 
