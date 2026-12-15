@@ -16,7 +16,10 @@ param(
     [string]$ComputerName,
     [string]$OutputDirectory,
     # Do not stop for a CSV review between export and conversion.
-    [switch]$NoPause
+    [switch]$NoPause,
+    # A local copy of the live PrinterData.json. Report-only: lists printer names and driver
+    # codes that would clash when the export is merged into it. Nothing is changed.
+    [string]$ExistingPrinterData
 )
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -91,8 +94,48 @@ Write-Host "  Output folder : $OutputDirectory"
 if ($Missing.Count) {
     Write-Warning "No zip was built for: $($Missing -join ', '). Their DriverZip is still a PASTE_ placeholder in the JSON."
 }
+# The installer refuses a PrinterName that appears twice, and a PresetDriver that appears twice
+# hands it more than one driver entry. Both compare case-insensitively (-eq), so this does too.
+if ($ExistingPrinterData) {
+    Write-Host ""
+    try {
+        $Live = Get-Content -LiteralPath $ExistingPrinterData -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $LiveNames   = @($Live.printers | ForEach-Object { [string]$_.PrinterName })
+        $LiveCodes   = @($Live.drivers  | ForEach-Object { [string]$_.PresetDriver })
+        $NameClashes = @($Data.printers | Where-Object { $LiveNames -contains [string]$_.PrinterName } | ForEach-Object { $_.PrinterName })
+        $CodeClashes = @($Data.drivers  | Where-Object { $LiveCodes -contains [string]$_.PresetDriver } | ForEach-Object { $_.PresetDriver })
+        # Same driver already in the catalog under another code: reuse that code instead of adding a second entry.
+        $SameDriver  = @(foreach ($d in $Data.drivers) {
+            if ($CodeClashes -contains $d.PresetDriver) { continue }
+            $match = @($Live.drivers | Where-Object { [string]$_.DriverName -eq [string]$d.DriverName } | ForEach-Object { $_.PresetDriver })
+            if ($match.Count) { "$($d.PresetDriver)  ->  already in the catalog as: $($match -join ', ')" }
+        })
+
+        if (-not ($NameClashes.Count -or $CodeClashes.Count -or $SameDriver.Count)) {
+            Write-Host "No clashes with $ExistingPrinterData." -ForegroundColor Green
+        } else {
+            Write-Host "CLASHES WITH THE LIVE PrinterData.json ($ExistingPrinterData)" -ForegroundColor Yellow
+            if ($NameClashes.Count) {
+                Write-Warning "$($NameClashes.Count) printer name(s) already exist. Merged as-is, installs of these printers stop with an error. Drop or rename them:"
+                $NameClashes | ForEach-Object { Write-Host "    $_" }
+            }
+            if ($CodeClashes.Count) {
+                Write-Warning "$($CodeClashes.Count) PresetDriver code(s) already exist. Keep one entry per code:"
+                $CodeClashes | ForEach-Object { Write-Host "    $_" }
+            }
+            if ($SameDriver.Count) {
+                Write-Host "  These drivers are already in the catalog under another code. To reuse it, point the printers at that code and drop the new driver entry:"
+                $SameDriver | ForEach-Object { Write-Host "    $_" }
+            }
+        }
+    } catch {
+        Write-Warning "Could not check against '$ExistingPrinterData': $($_.Exception.Message)"
+    }
+}
+
 Write-Host ""
 Write-Host "NEXT STEPS:" -ForegroundColor Yellow
 Write-Host "  1. Upload the 'Drivers' folder (inside the 'printers' folder above) into the 'printers' blob container."
 Write-Host "  2. Merge printers[] and drivers[] from $ServerName.PrinterData.json into the live PrinterData.json."
+Write-Host "     Every PrinterName and every PresetDriver must appear only once after the merge."
 Write-Host "  3. Test one printer per driver on a test device before wider deployment."

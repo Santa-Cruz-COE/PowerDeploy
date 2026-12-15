@@ -719,8 +719,17 @@ Function Printer--Export-From-PrintServer {
 
     $ServerName = ([string](Read-Host "Print server name (leave blank if this computer is the print server)")).Trim().TrimStart('\')
 
+    Write-Log ""
+    Write-Log "Optional: the path to a downloaded copy of the live PrinterData.json."
+    Write-Log "Printer names and driver codes that already exist in it are listed at the end, so the merge does not create duplicates."
+    $ExistingPrinterData = ([string](Read-Host "PrinterData.json path (leave blank to skip)")).Trim().Trim('"').Trim("'")
+    while ($ExistingPrinterData -and -not (Test-Path -LiteralPath $ExistingPrinterData -PathType Leaf)) {
+        Write-Log "No file at '$ExistingPrinterData'." "ERROR"
+        $ExistingPrinterData = ([string](Read-Host "PrinterData.json path (leave blank to skip)")).Trim().Trim('"').Trim("'")
+    }
+
     Write-Host ""
-    & $ExportPrintServer_ScriptPath -ComputerName $ServerName
+    & $ExportPrintServer_ScriptPath -ComputerName $ServerName -ExistingPrinterData $ExistingPrinterData
 
 }
 

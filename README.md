@@ -406,6 +406,10 @@ The same deployment serves two execution paths from one definition:
 
 Reading another server needs an account with **administrator rights on it**: driver files are copied through its `C$` share. Without them you still get the printer list and JSON, with `PASTE_` placeholders and no zips.
 
+Setup also asks for an optional local copy of your live `PrinterData.json`. Given one, it lists every exported printer name and driver code that already exists there, and drivers already in it under another code. Nothing is changed.
+
+> **Before you merge:** every `PrinterName` and every `PresetDriver` must appear only once in `PrinterData.json`. The printer installer stops with an error for a printer name that appears twice, and a driver code that appears twice gives it more than one driver entry. Exported driver codes are generated from the driver name (e.g. `HP_UNIVERSAL_PRINTING_PCL_6_WIN_X64`), so a driver already in your catalog under your own code becomes a second entry unless you point its printers at the existing code.
+
 > **Review before use:** installing a printer from an exported zip has not been verified yet. Test one printer per driver before wider deployment.
 
 The same steps are also available as separate scripts.
@@ -426,7 +430,7 @@ These four tools turn an existing Windows print server into `PrinterData.json` e
    - **From a manufacturer's driver pack** — on an admin workstation, run [`Convert-VendorPack-ToDriverZip.ps1`](Other_Tools/Convert-VendorPack-ToDriverZip.ps1) `-PackPath <pack>`, or use Setup's `Printer--Convert-Vendor-DriverPack`. It accepts a vendor `.zip`, a self-extracting `.exe` (needs 7-Zip installed), or an already-extracted folder. It reads the INFs to find the real printer driver; if more than one INF still matches, it asks you to choose. Options: `-DriverName`, `-PresetDriver`, `-Analyze`, `-BlobPathPrefix`, and `-OutputDirectory`. Output: `TEMP\DriverPacks\<pack>-<arch>.zip` plus `<pack>.driver-entry.json`.
 5. **Upload the zips** to your printers container in Azure Blob.
 6. **Fill in the placeholders** — set each `DriverZip` to the zip's blob path, and check that every printer's `PresetDriver` matches a `drivers[]` entry.
-7. **Merge** the reviewed `printers[]` and `drivers[]` entries into your private `PrinterData.json` in Azure Blob.
+7. **Merge** the reviewed `printers[]` and `drivers[]` entries into your private `PrinterData.json` in Azure Blob. Every `PrinterName` and every `PresetDriver` must appear only once after the merge.
 
 ---
 
