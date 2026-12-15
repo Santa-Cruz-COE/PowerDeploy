@@ -1182,7 +1182,8 @@ Add-TestCase 'O71' 'wizard text: product voice, one name per thing, the agreed t
                             '3 - Intune Platform Script only', 'How do you want to set it up?', '1 - Guided manual steps', '2 - Automatic via API',
                             'UPLOAD REGISTRY REMEDIATION TO INTUNE', 'UPLOAD REGISTRY PLATFORM SCRIPT TO INTUNE', 'Devices > Scripts and remediations',
                             'Enter the numbers to delete, separated by commas, or press Enter to delete nothing.', '(just uploaded)',
-                            'NOTE: Device groups (or /AllDevices) are recommended.', 'Scripts assigned to user groups run later, in the account setup phase',
+                            'NOTE: Device groups (or /AllDevices) are required when', 'Scripts assigned to user groups run later, in the account setup phase',
+                            'Autopilot fails', 'User groups are safe only when every app and printer that needs the values is also assigned to user groups',
                             'The registry script files have been created.', 'Detection script file:', 'Remediation script file:', 'Platform script file:',
                             'Packaging the remediation script as an .intunewin package...', 'Do you need the .intunewin package of the remediation script?', 'The .intunewin package has been created at: ', '(for example: Test Devices; Lab Devices)')) {
         Assert-True ($text.Contains($required)) "the wizard says: $required"
@@ -1261,7 +1262,7 @@ Add-TestCase 'O80' 'wizard, automatic setup via API: plan, groups, overlap warni
     Assert-Like '*Intune Platform Script: none exists for deploy mode PRODUCTION, so a new one will be created.*' $log 'the plan is stated'
     Assert-Like ('*Intune Remediation: the existing one will be updated: POWERDEPLOY ORG REGISTRY: Remediation (' + $rem + ')*') $log 'with the existing object'
     Assert-Like '*The Intune Platform Script is new, so it needs groups.*' $log 'why Enter cannot keep'
-    Assert-Like '*NOTE: Device groups (or /AllDevices) are recommended.*account setup phase*' $log 'the device group note'
+    Assert-Like '*NOTE: Device groups (or /AllDevices) are required when*account setup phase*Autopilot fails*' $log 'the device group note'
     Assert-Like ('*Other registry scripts in Intune are already assigned*' + $other + '*IT PCs*') $log 'the overlap is shown with its ID and group'
     Assert-Like '*Enter the groups to assign the Intune Remediation and the Intune Platform Script to*' $log 'one order, the order of the menu'
     Assert-Like '*REVIEW - nothing has been changed in Intune yet*' $log 'the review'

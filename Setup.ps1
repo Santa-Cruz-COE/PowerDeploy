@@ -5217,7 +5217,7 @@ Function Show-OrgRegistryGuidedPlatformScript {
         Write-Log ""
         Write-Log "   9. Click Next to go to the Scope tags page. Add scope tags if the tenant uses them."
         Write-Log ""
-        Write-Log "  10. Click Next to go to the Assignments page. Device groups (or All devices) are recommended: during Autopilot, device groups run the Intune Platform Script in the device setup phase, before PowerDeploy's apps and printers install. User groups run it later, in the account setup phase. Start with a small test group of devices."
+        Write-Log "  10. Click Next to go to the Assignments page. Use device groups (or All devices) when any PowerDeploy app or printer that needs these values is assigned to device groups: during Autopilot, device groups run the Intune Platform Script in the device setup phase, before those installs. User groups run it only after the user signs in, in the account setup phase, so device-assigned installs that need the values fail, and if one of them blocks device setup, Autopilot fails. User groups are safe only when every app and printer that needs the values is also assigned to user groups (printers always need the values; apps need them when they come from the private catalog or Azure Blob, or have a prerequisite that does). Start with a small test group of devices."
         Write-Log ""
         Write-Log "  11. Click Next, then ""Add""."
         Write-Log ""
@@ -5238,7 +5238,7 @@ Function Show-OrgRegistryGuidedPlatformScript {
         Write-Log "        Enforce script signature check: No"
         Write-Log "        Run script in 64-bit PowerShell host: Yes"
         Write-Log ""
-        Write-Log "   3. Assignments: device groups (or All devices) are recommended. During Autopilot, device groups run it in the device setup phase, before PowerDeploy's apps and printers install. User groups run it later, in the account setup phase."
+        Write-Log "   3. Assignments: use device groups (or All devices) when any PowerDeploy app or printer that needs these values is assigned to device groups. During Autopilot, device groups run it in the device setup phase, before those installs. User groups run it only after the user signs in, in the account setup phase, so device-assigned installs that need the values fail, and if one of them blocks device setup, Autopilot fails. User groups are safe only when every app and printer that needs the values is also assigned to user groups."
         Write-Log ""
         Write-Log "   4. Click ""Review + save"", then ""Save""."
         Write-Log ""
@@ -5375,7 +5375,7 @@ Function Read-OrgRegistryAssignment {
         }
 
         $Note = @()
-        if ($Types -contains 'PlatformScript') { $Note += "NOTE: Device groups (or /AllDevices) are recommended. During Autopilot, scripts assigned to device groups run in the device setup phase, before PowerDeploy's apps and printers install. Scripts assigned to user groups run later, in the account setup phase, so PowerDeploy apps and printers assigned to device groups could install before the organization registry values are in place." }
+        if ($Types -contains 'PlatformScript') { $Note += "NOTE: Device groups (or /AllDevices) are required when any PowerDeploy app or printer that needs the organization registry values is assigned to device groups. During Autopilot, scripts assigned to device groups run in the device setup phase, before those installs. Scripts assigned to user groups run later, in the account setup phase, after the user signs in: device-assigned installs that need the values then fail, and if one of them blocks device setup, Autopilot fails. User groups are safe only when every app and printer that needs the values is also assigned to user groups. Printers always need the values; apps need them when they come from the private catalog or Azure Blob, or have a prerequisite that does." }
         if ($KeepOption.Available) { $Note += "Press Enter to keep the current assignments, or type exit to cancel." }
         else { $Note += "Type exit to cancel." }
 
