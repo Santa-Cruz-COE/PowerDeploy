@@ -88,6 +88,30 @@
     Unstamped (no working directory): console only. Nothing but the restore script and state.json
     is ever written into the work folder in Program Files.
 
+    What the log shows besides the decisions (read only; these checks never change what keep-awake
+    does, never fail a run and never delay a restore):
+      - Power policy. An Intune or Group Policy power policy does not switch plans: it overrides
+        single settings of the active (temporary) plan. Apply logs, for display off, display off
+        while locked, sleep and hibernate (plugged in and on battery), either "Power policy: none
+        controls ..." or one WARNING per setting a policy controls, with its value and source
+        (Intune, or Group Policy or another tool); a policy value of never is logged as INFO. A
+        policy that selects the active power plan is a WARNING too. Apply also logs the inactivity
+        lock ("Interactive logon: Machine inactivity limit"). Read from
+        HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings (ACSettingIndex / DCSettingIndex,
+        ActivePowerScheme), HKLM\SOFTWARE\Microsoft\PolicyManager\current\device (Intune) and
+        HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System (InactivityTimeoutSecs).
+        Restore checks log "Power policy changed: ..." only when the picture differs from the
+        last check.
+      - Sleep. Each restore check reads the System log since the last check: Kernel-Power 506
+        (entering Modern Standby) and 42 (entering sleep) are logged as WARNING "The device went to
+        sleep at <time> (...) while keep-awake was active."; Kernel-Power 507 and
+        Power-Troubleshooter 1 (woke) as INFO. The task does not run while the device sleeps; the
+        first run after it wakes reports the events. When keep-awake ends, one summary line:
+        "Keep-awake was active from <time> to <time> (local time); the device did not sleep." or
+        "...; the device went to sleep <n> time(s), first at <time>."
+      state.json keeps LastCheckUtc, SleepCount, FirstSleepUtc and PolicyFingerprint for these
+      checks only; a missing or invalid value there is ignored.
+
     Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
     1 = not elevated, or anything failed (whatever this run changed was undone).
 
@@ -152,12 +176,32 @@ function Initialize-PDEspConstants {
 
     # Power settings set to 0 (never) on AC and DC. GUIDs, not aliases (checked with powercfg /aliases
     # and /aliasesh). VIDEOCONLOCK is a hidden setting that may be missing: a failure there is a warning.
+    # PolicyAc / PolicyDc: the Policy CSP Power names (Intune) that set the same setting; used only to
+    # name the source of a policy in the log. Console lock display off has no Policy CSP / ADMX setting.
     $script:PDKeepAwakeSettings = @(
-        [pscustomobject]@{ Name = 'Display off';              Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'; Optional = $false }
-        [pscustomobject]@{ Name = 'Console lock display off'; Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '8ec4b3a5-6868-48c2-be75-4f3044be88a7'; Optional = $true }
-        [pscustomobject]@{ Name = 'Sleep';                    Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'; Optional = $false }
-        [pscustomobject]@{ Name = 'Hibernate';                Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '9d7815a6-7ee4-497e-8888-515a05f02364'; Optional = $false }
+        [pscustomobject]@{ Name = 'Display off';              Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'; Optional = $false; PolicyAc = 'DisplayOffTimeoutPluggedIn'; PolicyDc = 'DisplayOffTimeoutOnBattery' }
+        [pscustomobject]@{ Name = 'Console lock display off'; Subgroup = '7516b95f-f776-4464-8c53-06167f40cc99'; Setting = '8ec4b3a5-6868-48c2-be75-4f3044be88a7'; Optional = $true;  PolicyAc = '';                           PolicyDc = '' }
+        [pscustomobject]@{ Name = 'Sleep';                    Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'; Optional = $false; PolicyAc = 'StandbyTimeoutPluggedIn';    PolicyDc = 'StandbyTimeoutOnBattery' }
+        [pscustomobject]@{ Name = 'Hibernate';                Subgroup = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '9d7815a6-7ee4-497e-8888-515a05f02364'; Optional = $false; PolicyAc = 'HibernateTimeoutPluggedIn';  PolicyDc = 'HibernateTimeoutOnBattery' }
     )
+
+    # Power policy (read only, for the log). Group Policy (Power.admx) and Intune (Policy CSP Power and
+    # ADMX_Power, both ADMX-backed with Power.admx) put a timeout at
+    # HKLM\<PDPowerPolicyKey>\<setting GUID>, values ACSettingIndex / DCSettingIndex (seconds), and the
+    # "Select an active power plan" / "Specify a custom active power plan" policies at
+    # HKLM\<PDPowerPolicyKey>, value ActivePowerScheme. Intune also records
+    # HKLM\<PDPolicyManagerKey>\<area>\<policy>_ProviderSet = 1 for a policy it sets.
+    $script:PDPowerPolicyKey          = 'SOFTWARE\Policies\Microsoft\Power\PowerSettings'
+    $script:PDPolicyManagerKey        = 'SOFTWARE\Microsoft\PolicyManager\current\device'
+    $script:PDActiveSchemePolicies    = @('InboxActiveSchemeOverride_2', 'CustomActiveSchemeOverride_2')
+    # "Interactive logon: Machine inactivity limit" (Intune: LocalPoliciesSecurityOptions /
+    # InteractiveLogon_MachineInactivityLimit), in seconds; 0 or absent = no inactivity lock.
+    $script:PDInactivityKey           = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $script:PDPolicyFingerprintPattern = '^[A-Za-z0-9=/,.-]{1,600}\z'
+
+    # Sleep detection (read only, for the log): System log events read per check, at most this many
+    # per provider.
+    $script:PDPowerEventMax = 100
 }
 
 # ---------------------------------------------------------------------------
@@ -409,6 +453,113 @@ function Get-PDInteractiveUserName {
         return [string]$computer.UserName
     } catch {
         return ''
+    }
+}
+
+# Power policy registry values, raw (READ ONLY; 64-bit registry view). Absent = $null.
+#   Settings          : hashtable "<setting GUID>|AC" / "|DC" -> ACSettingIndex / DCSettingIndex
+#   ActiveScheme      : ActivePowerScheme
+#   MdmPolicies       : Policy CSP names (Power, ADMX_Power) with <name>_ProviderSet = 1 (set by Intune)
+#   InactivitySeconds : InactivityTimeoutSecs;  InactivityMdm: set by Intune
+# Throws when the registry cannot be read (the caller logs it; nothing else depends on it).
+function Get-PDPowerPolicySnapshot {
+    $base = $null
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $settings = @{}
+        foreach ($setting in $script:PDKeepAwakeSettings) {
+            $key = $null
+            try {
+                $key = $base.OpenSubKey("$($script:PDPowerPolicyKey)\$($setting.Setting)", $false)
+                foreach ($side in @('AC', 'DC')) {
+                    $raw = $null
+                    if ($null -ne $key) { $raw = $key.GetValue("$($side)SettingIndex", $null) }
+                    $settings["$($setting.Setting)|$side"] = $raw
+                }
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        }
+
+        $activeScheme = $null
+        $key = $null
+        try {
+            $key = $base.OpenSubKey($script:PDPowerPolicyKey, $false)
+            if ($null -ne $key) { $activeScheme = $key.GetValue('ActivePowerScheme', $null) }
+        } finally {
+            if ($key) { $key.Dispose() }
+        }
+
+        $mdm = @()
+        $areas = @(
+            @{ Area = 'Power'; Names = @($script:PDKeepAwakeSettings | ForEach-Object { $_.PolicyAc; $_.PolicyDc } | Where-Object { $_ }) },
+            @{ Area = 'ADMX_Power'; Names = @($script:PDActiveSchemePolicies) }
+        )
+        foreach ($area in $areas) {
+            $key = $null
+            try {
+                $key = $base.OpenSubKey("$($script:PDPolicyManagerKey)\$($area.Area)", $false)
+                if ($null -eq $key) { continue }
+                foreach ($name in $area.Names) {
+                    if ((ConvertTo-PDInt64OrNull $key.GetValue("$($name)_ProviderSet", $null)) -eq 1) { $mdm += $name }
+                }
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        }
+
+        $inactivity = $null
+        $key = $null
+        try {
+            $key = $base.OpenSubKey($script:PDInactivityKey, $false)
+            if ($null -ne $key) { $inactivity = $key.GetValue('InactivityTimeoutSecs', $null) }
+        } finally {
+            if ($key) { $key.Dispose() }
+        }
+        $inactivityMdm = $false
+        $key = $null
+        try {
+            $key = $base.OpenSubKey("$($script:PDPolicyManagerKey)\LocalPoliciesSecurityOptions", $false)
+            if ($null -ne $key) { $inactivityMdm = ((ConvertTo-PDInt64OrNull $key.GetValue('InteractiveLogon_MachineInactivityLimit_ProviderSet', $null)) -eq 1) }
+        } finally {
+            if ($key) { $key.Dispose() }
+        }
+
+        return [pscustomobject]@{
+            Settings          = $settings
+            ActiveScheme      = $activeScheme
+            MdmPolicies       = $mdm
+            InactivitySeconds = $inactivity
+            InactivityMdm     = $inactivityMdm
+        }
+    } finally {
+        if ($base) { $base.Dispose() }
+    }
+}
+
+# System log records of one provider (READ ONLY), oldest first, at most $script:PDPowerEventMax,
+# logged at or after StartTime (UTC; a Local time is taken as it is). None found (or the provider is
+# not registered on this device): empty. Any other failure throws (the caller logs it and retries on
+# the next check).
+# Get-WinEvent reads StartTime as LOCAL time whatever its DateTimeKind (checked on Windows PowerShell
+# 5.1 and PowerShell 7: a UTC StartTime skips the hours of the UTC offset), so it gets local time,
+# one hour early so the repeated hour at the end of daylight saving time cannot skip events. The
+# caller keeps only events later than its UTC cursor.
+function Get-PDPowerEventRecords {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProviderName,
+        [Parameter(Mandatory = $true)][int[]]$Id,
+        [Parameter(Mandatory = $true)][datetime]$StartTime
+    )
+    $start = $StartTime
+    if ($start.Kind -ne [DateTimeKind]::Local) { $start = ([DateTime]::SpecifyKind($start, [DateTimeKind]::Utc)).ToLocalTime() }
+    $start = $start.AddHours(-1)
+    try {
+        return @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $ProviderName; Id = $Id; StartTime = $start } -MaxEvents $script:PDPowerEventMax -Oldest -ErrorAction Stop)
+    } catch {
+        $errorId = [string]$_.FullyQualifiedErrorId
+        if (($errorId -like 'NoMatchingEventsFound*') -or ($errorId -like 'NoMatchingProvidersFound*')) { return @() }
+        throw
     }
 }
 
@@ -894,6 +1045,24 @@ function ConvertTo-PDEspState {
             $forced = [bool]$Object.Forced
         }
 
+        # Logging-only fields (sleep detection, power policy). Missing (state written before they
+        # existed) or invalid = the default. They never make the state invalid: an invalid state ends
+        # keep-awake through the best-effort cleanup.
+        $lastCheck = $applied
+        $sleepCount = 0
+        $firstSleep = $null
+        $fingerprint = $null
+        try {
+            $value = ConvertTo-PDUtcDate $Object.LastCheckUtc
+            if (($null -ne $value) -and ($value -ge $applied)) { $lastCheck = $value }
+            $value = ConvertTo-PDInt64OrNull $Object.SleepCount
+            if (($null -ne $value) -and ($value -ge 0) -and ($value -le 1000000)) { $sleepCount = [int]$value }
+            $value = ConvertTo-PDUtcDate $Object.FirstSleepUtc
+            if (($null -ne $value) -and ($value -ge $applied)) { $firstSleep = $value }
+            $value = $Object.PolicyFingerprint
+            if (($value -is [string]) -and ($value -cmatch $script:PDPolicyFingerprintPattern)) { $fingerprint = $value }
+        } catch { }
+
         return [pscustomobject]@{
             OriginalSchemeGuid = $original
             TempSchemeGuid     = $temp
@@ -904,6 +1073,10 @@ function ConvertTo-PDEspState {
             DeployMode         = $mode
             SourceCommit       = $commit
             Forced             = $forced
+            LastCheckUtc       = $lastCheck
+            SleepCount         = $sleepCount
+            FirstSleepUtc      = $firstSleep
+            PolicyFingerprint  = $fingerprint
         }
     } catch {
         return $null
@@ -930,6 +1103,12 @@ function Write-PDEspState {
         if (-not (Test-Path -LiteralPath $script:PDWorkFolder -PathType Container)) { return $false }
         $seen = $null
         if ($null -ne $State.FirstUserSeenUtc) { $seen = ConvertTo-PDIsoUtc -Date $State.FirstUserSeenUtc }
+        $lastCheck = $State.LastCheckUtc
+        if ($null -eq $lastCheck) { $lastCheck = $State.AppliedUtc }
+        $firstSleep = $null
+        if ($null -ne $State.FirstSleepUtc) { $firstSleep = ConvertTo-PDIsoUtc -Date $State.FirstSleepUtc }
+        $fingerprint = $null
+        if ($null -ne $State.PolicyFingerprint) { $fingerprint = [string]$State.PolicyFingerprint }
         $ordered = [ordered]@{
             OriginalSchemeGuid = [string]$State.OriginalSchemeGuid
             TempSchemeGuid     = [string]$State.TempSchemeGuid
@@ -940,6 +1119,11 @@ function Write-PDEspState {
             DeployMode         = [string]$State.DeployMode
             SourceCommit       = [string]$State.SourceCommit
             Forced             = [bool]$State.Forced
+            # Logging only (see Invoke-PDEspDiagnostics).
+            LastCheckUtc       = (ConvertTo-PDIsoUtc -Date $lastCheck)
+            SleepCount         = [int]$State.SleepCount
+            FirstSleepUtc      = $firstSleep
+            PolicyFingerprint  = $fingerprint
         }
         $json = $ordered | ConvertTo-Json
         [System.IO.File]::WriteAllText((Get-PDStatePath), $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -948,6 +1132,339 @@ function Write-PDEspState {
         Write-Log "state.json could not be written ($($_.Exception.GetType().Name))." 'ERROR'
         return $false
     }
+}
+
+# ---------------------------------------------------------------------------
+# Power policy and sleep detection (READ ONLY, for the log)
+# ---------------------------------------------------------------------------
+# A power policy (Intune or Group Policy) does not switch plans: it overrides single setting values
+# on top of the active (temporary) plan, so the active plan alone does not show whether keep-awake
+# works. These checks only write log lines and logging-only fields in state.json. They never change
+# what keep-awake does, never fail a run, and never delay or block a restore.
+
+# Event and registry text made safe for one log line: control and format characters removed,
+# whitespace collapsed, at most 160 characters.
+function ConvertTo-PDLogText {
+    param([AllowNull()][object]$Text)
+    if ($null -eq $Text) { return '' }
+    $clean = (([string]$Text) -replace '[\p{Cc}\p{Cf}]', ' ') -replace '\s+', ' '
+    $clean = $clean.Trim()
+    if ($clean.Length -gt 160) { $clean = $clean.Substring(0, 157) + '...' }
+    return $clean
+}
+
+# A UTC time as local time for the log: HH:mm (or HH:mm:ss), with the date when it is not today.
+function Format-PDLocalTime {
+    param([Parameter(Mandatory = $true)][datetime]$Utc, [Parameter(Mandatory = $true)][datetime]$NowUtc, [switch]$Seconds)
+    $local = ([DateTime]::SpecifyKind($Utc, [DateTimeKind]::Utc)).ToLocalTime()
+    $today = ([DateTime]::SpecifyKind($NowUtc, [DateTimeKind]::Utc)).ToLocalTime().Date
+    $format = 'HH:mm'
+    if ($Seconds) { $format = 'HH:mm:ss' }
+    if ($local.Date -ne $today) { $format = 'yyyy-MM-dd ' + $format }
+    return $local.ToString($format, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# A registry policy value as a number of seconds; a DWORD above 0x7FFFFFFF is read as unsigned.
+# $null when it is not a number.
+function ConvertTo-PDPolicyNumber {
+    param([AllowNull()][object]$Value)
+    $number = ConvertTo-PDInt64OrNull $Value
+    if (($null -ne $number) -and ($Value -is [int]) -and ($number -lt 0)) { $number += 4294967296 }
+    return $number
+}
+
+# One finding per policy value present: { Key; Label; Value (seconds, plan GUID, or $null when not
+# usable); Source = Intune | Other }. Pure: reads only the snapshot.
+function Get-PDPowerPolicyFindings {
+    param([Parameter(Mandatory = $true)][object]$Snapshot)
+    $findings = @()
+    $mdm = @($Snapshot.MdmPolicies)
+    $settings = @($script:PDKeepAwakeSettings)
+    for ($i = 0; $i -lt $settings.Count; $i++) {
+        $setting = $settings[$i]
+        foreach ($side in @('AC', 'DC')) {
+            $raw = $null
+            if ($null -ne $Snapshot.Settings) { $raw = $Snapshot.Settings["$($setting.Setting)|$side"] }
+            if ($null -eq $raw) { continue }
+            $policyName = $setting.PolicyAc
+            $power = 'plugged in'
+            if ($side -eq 'DC') { $policyName = $setting.PolicyDc; $power = 'on battery' }
+            $source = 'Other'
+            if ((-not [string]::IsNullOrEmpty($policyName)) -and ($mdm -ccontains $policyName)) { $source = 'Intune' }
+            $findings += [pscustomobject]@{ Key = "S$i$($side.Substring(0, 1))"; Label = "$($setting.Name) ($power)"; Value = (ConvertTo-PDPolicyNumber $raw); Source = $source }
+        }
+    }
+    if ($null -ne $Snapshot.ActiveScheme) {
+        $plan = ([string]$Snapshot.ActiveScheme).Trim().Trim('{', '}').ToLowerInvariant()
+        if (-not (Test-PDGuid $plan)) { $plan = $null }
+        $source = 'Other'
+        foreach ($name in $script:PDActiveSchemePolicies) { if ($mdm -ccontains $name) { $source = 'Intune' } }
+        $findings += [pscustomobject]@{ Key = 'P'; Label = 'Active power plan'; Value = $plan; Source = $source }
+    }
+    return $findings
+}
+
+# Compact, comparable form of the findings for state.json: 'none', or "<key>=<value>/<I|O>,...".
+function Get-PDPowerPolicyFingerprint {
+    param([AllowNull()][object[]]$Findings)
+    $parts = @()
+    foreach ($finding in @($Findings | Where-Object { $null -ne $_ })) {
+        $value = 'x'
+        if ($null -ne $finding.Value) { $value = [string]$finding.Value }
+        $parts += "$($finding.Key)=$value/$(([string]$finding.Source).Substring(0, 1))"
+    }
+    if ($parts.Count -eq 0) { return 'none' }
+    return ($parts -join ',')
+}
+
+# The policy picture now. Never throws: { Ok; Error; Snapshot; Findings; Fingerprint ('unreadable'
+# when the registry could not be read) }.
+function Get-PDPowerPolicyResult {
+    try {
+        $snapshot = Get-PDPowerPolicySnapshot
+        if ($null -eq $snapshot) { throw (New-Object System.InvalidOperationException 'no power policy snapshot') }
+        $findings = @(Get-PDPowerPolicyFindings -Snapshot $snapshot)
+        return [pscustomobject]@{ Ok = $true; Error = ''; Snapshot = $snapshot; Findings = $findings; Fingerprint = (Get-PDPowerPolicyFingerprint -Findings $findings) }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Error = $_.Exception.GetType().Name; Snapshot = $null; Findings = @(); Fingerprint = 'unreadable' }
+    }
+}
+
+function Get-PDPowerPolicySourceText {
+    param([AllowNull()][string]$Source)
+    if ($Source -eq 'Intune') { return 'Intune' }
+    return 'Group Policy or another tool'
+}
+
+# One finding, short: "Sleep (plugged in) = 900 s (source: Intune)".
+function Format-PDPowerPolicyFinding {
+    param([Parameter(Mandatory = $true)][object]$Finding)
+    $source = Get-PDPowerPolicySourceText $Finding.Source
+    if ($Finding.Key -eq 'P') {
+        $plan = 'a value that is not a plan GUID'
+        if ($null -ne $Finding.Value) { $plan = [string]$Finding.Value }
+        return "active power plan = $plan (source: $source)"
+    }
+    if ($null -eq $Finding.Value) { return "$($Finding.Label) = a value that is not a number (source: $source)" }
+    if ($Finding.Value -eq 0) { return "$($Finding.Label) = never (source: $source)" }
+    return "$($Finding.Label) = $($Finding.Value) s (source: $source)"
+}
+
+# The full picture (apply, and the first restore check of a state without a recorded picture).
+function Write-PDPowerPolicyReport {
+    param([Parameter(Mandatory = $true)][object]$Result)
+    if (-not $Result.Ok) {
+        Write-Log "The power policy could not be read ($($Result.Error)); it is not known whether a power policy overrides keep-awake." 'WARNING'
+        return
+    }
+    $findings = @($Result.Findings)
+    if ($findings.Count -eq 0) {
+        Write-Log "Power policy: none controls display off, display off while locked, sleep or hibernate."
+        return
+    }
+    foreach ($finding in $findings) {
+        $source = Get-PDPowerPolicySourceText $finding.Source
+        if ($finding.Key -eq 'P') {
+            Write-Log "A power policy sets the $(Format-PDPowerPolicyFinding -Finding $finding). It can replace the temporary keep-awake plan." 'WARNING'
+        } elseif ($null -eq $finding.Value) {
+            Write-Log "A power policy controls $($finding.Label) with a value that is not a number (source: $source). It may override keep-awake for that setting." 'WARNING'
+        } elseif ($finding.Value -eq 0) {
+            Write-Log "A power policy controls $(Format-PDPowerPolicyFinding -Finding $finding). That is the same value keep-awake sets."
+        } else {
+            Write-Log "A power policy controls $(Format-PDPowerPolicyFinding -Finding $finding). It overrides keep-awake for that setting." 'WARNING'
+        }
+    }
+}
+
+# Apply only: the inactivity lock (after it, the console lock display timeout applies).
+function Write-PDInactivityLockLine {
+    param([Parameter(Mandatory = $true)][object]$Result)
+    if (-not $Result.Ok) { return }
+    $raw = $Result.Snapshot.InactivitySeconds
+    $source = 'policy'
+    if ($Result.Snapshot.InactivityMdm) { $source = 'policy, source: Intune' }
+    if ($null -eq $raw) { Write-Log "Inactivity lock: none."; return }
+    $seconds = ConvertTo-PDPolicyNumber $raw
+    if ($null -eq $seconds) { Write-Log "Inactivity lock: set to a value that is not a number ($source)."; return }
+    if ($seconds -eq 0) { Write-Log "Inactivity lock: none."; return }
+    Write-Log "Inactivity lock: $seconds s ($source)."
+}
+
+# Restore checks: one WARNING when the picture differs from the one recorded in state.json.
+function Format-PDPowerPolicyChange {
+    param([Parameter(Mandatory = $true)][object]$Result)
+    if (-not $Result.Ok) { return "Power policy changed: it could not be read ($($Result.Error))." }
+    $findings = @($Result.Findings)
+    if ($findings.Count -eq 0) { return "Power policy changed: none controls display off, display off while locked, sleep or hibernate now." }
+    $parts = @($findings | ForEach-Object { Format-PDPowerPolicyFinding -Finding $_ })
+    return ("Power policy changed: " + ($parts -join '; ') + ". A policy value other than never overrides keep-awake for that setting.")
+}
+
+# One System log record as { TimeUtc; RecordId; Kind = Sleep | Wake; What; Reason }, or $null when
+# it is not one of the four events. Reason: the text after "Reason:" / "Wake Source:" in the event
+# message (English Windows); else the trimmed message (other languages); else the numeric reason
+# code from the event data.
+function ConvertTo-PDPowerEvent {
+    param([AllowNull()][object]$Record)
+    if ($null -eq $Record) { return $null }
+    $provider = [string]$Record.ProviderName
+    $id = ConvertTo-PDInt64OrNull $Record.Id
+    $kind = $null
+    $what = $null
+    if ($provider -eq 'Microsoft-Windows-Kernel-Power') {
+        switch ($id) {
+            506 { $kind = 'Sleep'; $what = 'Modern Standby' }
+            42  { $kind = 'Sleep'; $what = 'sleep' }
+            507 { $kind = 'Wake';  $what = 'Modern Standby ended' }
+        }
+    } elseif (($provider -eq 'Microsoft-Windows-Power-Troubleshooter') -and ($id -eq 1)) {
+        $kind = 'Wake'; $what = 'resumed from sleep'
+    }
+    if ($null -eq $kind) { return $null }
+    $time = ConvertTo-PDUtcDate $Record.TimeCreated
+    if ($null -eq $time) { return $null }
+
+    $message = ''
+    try { $message = ConvertTo-PDLogText $Record.Message } catch { $message = '' }
+    $reason = ''
+    $found = [regex]::Match($message, '(?i)\b(?:Reason|Wake Source):\s*(.+?)\s*\.?\s*\z')
+    if ($found.Success) {
+        $reason = ConvertTo-PDLogText $found.Groups[1].Value
+    } elseif ($message) {
+        $reason = $message
+    } else {
+        try {
+            $xml = [xml]$Record.ToXml()
+            $code = @($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'Reason' })
+            if ($code.Count -gt 0) { $reason = 'reason code ' + (ConvertTo-PDLogText $code[0].InnerText) }
+        } catch { }
+    }
+    if (-not $reason) { $reason = 'unknown' }
+
+    $recordId = ConvertTo-PDInt64OrNull $Record.RecordId
+    if ($null -eq $recordId) { $recordId = 0 }
+    return [pscustomobject]@{ TimeUtc = $time; RecordId = $recordId; Kind = $kind; What = $what; Reason = $reason }
+}
+
+# Sleep and wake events with AfterUtc < time <= UntilUtc, oldest first: { Events; Truncated }.
+# Throws when the System log cannot be read.
+function Get-PDPowerEventsSince {
+    param([Parameter(Mandatory = $true)][datetime]$AfterUtc, [Parameter(Mandatory = $true)][datetime]$UntilUtc)
+    $records = @()
+    $truncated = $false
+    foreach ($query in @(
+        @{ Provider = 'Microsoft-Windows-Kernel-Power'; Id = @(506, 507, 42) },
+        @{ Provider = 'Microsoft-Windows-Power-Troubleshooter'; Id = @(1) }
+    )) {
+        $batch = @(Get-PDPowerEventRecords -ProviderName $query.Provider -Id $query.Id -StartTime $AfterUtc)
+        if ($batch.Count -ge $script:PDPowerEventMax) { $truncated = $true }
+        $records += $batch
+    }
+    $events = @()
+    foreach ($record in $records) {
+        $powerEvent = ConvertTo-PDPowerEvent -Record $record
+        if ($null -eq $powerEvent) { continue }
+        if (($powerEvent.TimeUtc -gt $AfterUtc) -and ($powerEvent.TimeUtc -le $UntilUtc)) { $events += $powerEvent }
+    }
+    return [pscustomobject]@{ Events = @($events | Sort-Object -Property TimeUtc, RecordId); Truncated = $truncated }
+}
+
+# Logs the sleep and wake events since the last check and counts sleep in the state (in memory).
+# Returns { ReadOk; Changed }. The cursor (LastCheckUtc) moves only after a successful read, to 5
+# seconds before now (whole seconds), so an event written a moment late is read next time; events
+# are counted only when later than the cursor, so none is counted twice.
+# The restore task does not run while the device sleeps, but the events persist in the System log,
+# so the first run after the device wakes reports them.
+function Invoke-PDSleepCheck {
+    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+    $after = $State.LastCheckUtc
+    if ($null -eq $after) { $after = $State.AppliedUtc }
+    $until = $NowUtc.AddTicks(-($NowUtc.Ticks % [TimeSpan]::TicksPerSecond)).AddSeconds(-5)
+    if ($until -le $after) { return [pscustomobject]@{ ReadOk = $true; Changed = $false } }
+
+    try {
+        $read = Get-PDPowerEventsSince -AfterUtc $after -UntilUtc $until
+    } catch {
+        Write-Log "Sleep and wake events could not be read from the System log ($($_.Exception.GetType().Name)); the next check reads them again." 'WARNING'
+        return [pscustomobject]@{ ReadOk = $false; Changed = $false }
+    }
+
+    $events = @($read.Events)
+    foreach ($powerEvent in $events) {
+        $at = Format-PDLocalTime -Utc $powerEvent.TimeUtc -NowUtc $NowUtc -Seconds
+        if ($powerEvent.Kind -eq 'Sleep') {
+            $State.SleepCount = [int]$State.SleepCount + 1
+            if ($null -eq $State.FirstSleepUtc) { $State.FirstSleepUtc = $powerEvent.TimeUtc }
+            Write-Log "The device went to sleep at $at ($($powerEvent.What), reason: $($powerEvent.Reason)) while keep-awake was active." 'WARNING'
+        } else {
+            Write-Log "The device woke at $at ($($powerEvent.What), reason: $($powerEvent.Reason))."
+        }
+    }
+    if ($read.Truncated) {
+        Write-Log "More than $($script:PDPowerEventMax) power events of one kind since the last check; only the first $($script:PDPowerEventMax) were read, so the sleep count may be low." 'WARNING'
+    }
+    $State.LastCheckUtc = $until
+    return [pscustomobject]@{ ReadOk = $true; Changed = (($events.Count -gt 0) -or $read.Truncated) }
+}
+
+# Every restore check: power policy changes and sleep since the last check. state.json is written
+# only when something new was logged (a failed write means the next check reads the same period
+# again). Never throws; returns { SleepReadOk }.
+function Invoke-PDEspDiagnostics {
+    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+    $sleepReadOk = $false
+    $changed = $false
+    try {
+        $policy = Get-PDPowerPolicyResult
+        if ([string]$policy.Fingerprint -cne [string]$State.PolicyFingerprint) {
+            if ($null -eq $State.PolicyFingerprint) {
+                Write-PDPowerPolicyReport -Result $policy
+            } else {
+                Write-Log (Format-PDPowerPolicyChange -Result $policy) 'WARNING'
+            }
+            $State.PolicyFingerprint = [string]$policy.Fingerprint
+            $changed = $true
+        }
+    } catch {
+        Write-Log "The power policy check failed ($($_.Exception.GetType().Name))." 'WARNING'
+    }
+    try {
+        $sleep = Invoke-PDSleepCheck -State $State -NowUtc $NowUtc
+        $sleepReadOk = [bool]$sleep.ReadOk
+        if ($sleep.Changed) { $changed = $true }
+    } catch {
+        Write-Log "The sleep check failed ($($_.Exception.GetType().Name))." 'WARNING'
+    }
+    if ($changed) {
+        try {
+            if (-not (Write-PDEspState -State $State)) {
+                Write-Log "The sleep count and power policy record could not be saved in state.json; the next check reads the same period again." 'WARNING'
+            }
+        } catch { }
+    }
+    return [pscustomobject]@{ SleepReadOk = $sleepReadOk }
+}
+
+# At restore (every reason), before cleanup: one line for the whole keep-awake period.
+function Write-PDKeepAwakeSummary {
+    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc, [bool]$SleepReadOk = $true)
+    $text = "Keep-awake was active from $(Format-PDLocalTime -Utc $State.AppliedUtc -NowUtc $NowUtc) to $(Format-PDLocalTime -Utc $NowUtc -NowUtc $NowUtc) (local time); "
+    $level = 'INFO'
+    $count = [int]$State.SleepCount
+    if ($count -le 0) {
+        $text += 'the device did not sleep.'
+    } else {
+        $level = 'WARNING'
+        $text += "the device went to sleep $count time(s)"
+        if ($null -ne $State.FirstSleepUtc) { $text += ", first at $(Format-PDLocalTime -Utc $State.FirstSleepUtc -NowUtc $NowUtc -Seconds)" }
+        $text += '.'
+    }
+    if (-not $SleepReadOk) {
+        $cursor = $State.LastCheckUtc
+        if ($null -eq $cursor) { $cursor = $State.AppliedUtc }
+        $text += " The System log could not be read in this check, so sleep after $(Format-PDLocalTime -Utc $cursor -NowUtc $NowUtc -Seconds) is not counted."
+    }
+    Write-Log $text $level
 }
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1596,12 @@ function Invoke-PDEspRestore {
     }
 
     $now = Get-PDUtcNow
+
+    # Read only, for the log: power policy changes and sleep since the last check. Runs before the
+    # decision below and never changes it (it does not throw; its state.json fields are logging only).
+    $diagnostics = $null
+    try { $diagnostics = Invoke-PDEspDiagnostics -State $state -NowUtc $now } catch { }
+
     $reason = $null
     if ($Force) { $reason = 'restore requested (-Force)' }
 
@@ -1133,6 +1656,10 @@ function Invoke-PDEspRestore {
     }
 
     Write-Log "Restoring: $reason."
+    # The events were read in this run (above), so the summary covers the whole period.
+    $sleepReadOk = $false
+    if ($null -ne $diagnostics) { $sleepReadOk = [bool]$diagnostics.SleepReadOk }
+    try { Write-PDKeepAwakeSummary -State $state -NowUtc $now -SleepReadOk $sleepReadOk } catch { }
     return (Restore-PDEspPowerPlan -State $state)
 }
 
@@ -1168,7 +1695,12 @@ function Get-PDRestoreFunctionNames {
         'Get-PDFileSystemInfo', 'Remove-PDPathNoFollow', 'Test-PDStrictFileSystemSecurity',
         'Get-PDPathSecurity', 'Test-PDWorkFolderSecure', 'Remove-PDWorkFolder', 'Get-PDStatePath', 'ConvertTo-PDEspState',
         'Read-PDEspState', 'Write-PDEspState', 'Test-PDDeviceClean', 'Invoke-PDEspBestEffortCleanup',
-        'Remove-PDEspArtifacts', 'Restore-PDEspPowerPlan', 'Invoke-PDEspRestore', 'Invoke-PDEspRestoreRun'
+        'Remove-PDEspArtifacts', 'Restore-PDEspPowerPlan', 'Invoke-PDEspRestore', 'Invoke-PDEspRestoreRun',
+        'Get-PDPowerPolicySnapshot', 'Get-PDPowerEventRecords', 'ConvertTo-PDLogText', 'Format-PDLocalTime',
+        'ConvertTo-PDPolicyNumber', 'Get-PDPowerPolicyFindings', 'Get-PDPowerPolicyFingerprint',
+        'Get-PDPowerPolicyResult', 'Get-PDPowerPolicySourceText', 'Format-PDPowerPolicyFinding',
+        'Write-PDPowerPolicyReport', 'Format-PDPowerPolicyChange', 'ConvertTo-PDPowerEvent',
+        'Get-PDPowerEventsSince', 'Invoke-PDSleepCheck', 'Invoke-PDEspDiagnostics', 'Write-PDKeepAwakeSummary'
     )
 }
 
@@ -1327,6 +1859,17 @@ function Invoke-PDEspApply {
     }
     Write-Log "Active plan: $active"
 
+    # Read only, for the log: a power policy overrides single settings of whatever plan is active.
+    $policyFingerprint = 'unreadable'
+    try {
+        $policy = Get-PDPowerPolicyResult
+        $policyFingerprint = [string]$policy.Fingerprint
+        Write-PDPowerPolicyReport -Result $policy
+        Write-PDInactivityLockLine -Result $policy
+    } catch {
+        Write-Log "The power policy check failed ($($_.Exception.GetType().Name))." 'WARNING'
+    }
+
     $taskState = Get-PDRestoreTaskState
     if (($active -eq $temp) -and ($null -ne (Get-PDFileSystemInfo -Path (Get-PDStatePath))) -and ($taskState -eq 'Present')) {
         Write-Log "Keep-awake is already active on this device (temporary plan active, state file and restore task present). Nothing was changed." 'SUCCESS'
@@ -1368,16 +1911,21 @@ function Invoke-PDEspApply {
         $original = $active
     }
 
+    $appliedUtc = Get-PDUtcNow
     $state = [pscustomobject]@{
         OriginalSchemeGuid = $original
         TempSchemeGuid     = $temp
-        AppliedUtc         = (Get-PDUtcNow)
+        AppliedUtc         = $appliedUtc
         FirstUserSeenUtc   = $null
         KeepAwakeHours     = [int]$script:PDKeepAwakeHours
         MaxDays            = [int]$script:PDMaxDays
         DeployMode         = $script:PDDeployModeSafe
         SourceCommit       = $script:PDSourceCommitSafe
         Forced             = $forced
+        LastCheckUtc       = $appliedUtc
+        SleepCount         = 0
+        FirstSleepUtc      = $null
+        PolicyFingerprint  = $policyFingerprint
     }
 
     try {

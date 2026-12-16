@@ -20,6 +20,8 @@
       - Scheduled tasks: fake Get / Register / Unregister. The task DEFINITION is built for real
         (New-ScheduledTask objects) and inspected, never registered.
       - Registry (Enrollments\FirstSync), CIM (signed-in user), clock, elevation: fakes.
+      - Power policy registry values and System log power events (logging only): fakes. P11 runs
+        the shipped readers once against this device, read only (registry reads, Get-WinEvent).
       - The work folder is a fresh folder under %TEMP%, never C:\Program Files\PowerDeploy-EspKeepAwake.
     The scripts run as child processes (template, generated script, restore script) are run only
     when this session is NOT elevated: they stop at their elevation check (exit 1) before changing
@@ -176,6 +178,11 @@ function New-PDFakeDevice {
         Elevated      = $true
         FolderFails   = $false
         FolderSecure  = $null
+        Policy        = (New-PDFakePolicy)
+        PolicyThrows  = $false
+        Events        = New-Object System.Collections.Generic.List[object]
+        EventsThrow   = $false
+        EventQueries  = New-Object System.Collections.Generic.List[string]
     }
     $script:LogLines = @()
     Reset-PDTestConstants
@@ -243,6 +250,58 @@ function Test-PDIsElevated { return [bool]$script:Fake.Elevated }
 function Get-PDUtcNow { return $script:Fake.Now }
 function Get-PDFirstSyncInfo { return @($script:Fake.FirstSync) }
 function Get-PDInteractiveUserName { return [string]$script:Fake.UserName }
+
+# Power policy registry seam: a fake snapshot (no policy unless a case sets one).
+function New-PDFakePolicy {
+    param([hashtable]$Values = @{}, [object]$ActiveScheme = $null, [string[]]$Mdm = @(), [object]$Inactivity = $null, [bool]$InactivityMdm = $false)
+    $settings = @{}
+    foreach ($k in $Values.Keys) { $settings[$k] = $Values[$k] }
+    return [pscustomobject]@{ Settings = $settings; ActiveScheme = $ActiveScheme; MdmPolicies = @($Mdm); InactivitySeconds = $Inactivity; InactivityMdm = $InactivityMdm }
+}
+function Get-PDPowerPolicySnapshot {
+    if ($script:Fake.PolicyThrows) { throw (New-Object System.UnauthorizedAccessException 'fake policy read failure') }
+    return $script:Fake.Policy
+}
+
+# System log seam: fake records, filtered like Get-WinEvent -FilterHashtable (provider, Id,
+# StartTime compared in UTC), oldest first.
+function Get-PDPowerEventRecords {
+    param([Parameter(Mandatory = $true)][string]$ProviderName, [Parameter(Mandatory = $true)][int[]]$Id, [Parameter(Mandatory = $true)][datetime]$StartTime)
+    $script:Fake.EventQueries.Add("$ProviderName|$(ConvertTo-PDIsoUtc -Date $StartTime)")
+    if ($script:Fake.EventsThrow) { throw (New-Object System.InvalidOperationException 'fake event log failure') }
+    $start = $StartTime.ToUniversalTime()
+    return @($script:Fake.Events | Where-Object { ($_.ProviderName -eq $ProviderName) -and ($Id -contains $_.Id) -and ($_.TimeCreated.ToUniversalTime() -ge $start) } | Sort-Object -Property { $_.TimeCreated.ToUniversalTime() }, RecordId)
+}
+
+$script:FakeRecordId = 1000
+# A record shaped like Get-WinEvent output: ProviderName, Id, TimeCreated (local), RecordId, Message,
+# ToXml(). -Message '' = no message text (the reason code then comes from the event data).
+function New-PDFakeEvent {
+    param([Parameter(Mandatory = $true)][int]$Id, [Parameter(Mandatory = $true)][datetime]$AtUtc, [string]$Reason = 'Idle Timeout', [string]$Provider = 'Microsoft-Windows-Kernel-Power', [string]$Message = '<english>', [int]$ReasonCode = 12)
+    if ($Message -eq '<english>') {
+        switch ($Id) {
+            506 { $Message = "The system is entering Modern Standby `r`n`r`nReason: $Reason." }
+            507 { $Message = "The system is exiting Modern Standby `r`n`r`nReason: $Reason." }
+            42  { $Message = "The system is entering sleep.`r`n`r`nSleep Reason: $Reason" }
+            1   { $Message = "The system has returned from a low power state.`r`n`r`nSleep Time: $([char]0x200E)2026$([char]0x200E)-12-11T12:00:00Z`r`nWake Time: 2026-12-11T12:05:00Z`r`n`r`nWake Source: $Reason" }
+        }
+    }
+    $script:FakeRecordId++
+    $record = [pscustomobject]@{
+        ProviderName = $Provider
+        Id           = $Id
+        TimeCreated  = ([DateTime]::SpecifyKind($AtUtc, [DateTimeKind]::Utc)).ToLocalTime()
+        RecordId     = [long]$script:FakeRecordId
+        Message      = $Message
+        ReasonCode   = $ReasonCode
+    }
+    $record | Add-Member -MemberType ScriptMethod -Name ToXml -Value { "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><EventData><Data Name='Reason'>$($this.ReasonCode)</Data></EventData></Event>" }
+    return $record
+}
+function Add-PDFakeEvent {
+    param([Parameter(Mandatory = $true)][int]$Id, [Parameter(Mandatory = $true)][datetime]$AtUtc, [string]$Reason = 'Idle Timeout', [string]$Provider = 'Microsoft-Windows-Kernel-Power')
+    $script:Fake.Events.Add((New-PDFakeEvent -Id $Id -AtUtc $AtUtc -Reason $Reason -Provider $Provider))
+}
 # The tri-state lookup seam (the real Get-PDRestoreTask / Get-PDRestoreTaskState sit on top of it).
 function Get-PDRestoreTaskLookup {
     if ($script:Fake.TaskLookupUnknown) { return [pscustomobject]@{ State = 'Unknown'; Task = $null } }
@@ -1447,6 +1506,443 @@ Add-TestCase 'F3' 'not forced: IsSyncDone still restores (normal apply, and -For
     $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1))
     Assert-Equal 0 (Invoke-PDEspRestore) 'legacy state'
     Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'legacy state, account setup finished'
+}
+
+# ---------------------------------------------------------------------------
+# Power policy and sleep detection (read only, logging; fake registry and System log)
+# ---------------------------------------------------------------------------
+
+$script:GuidDisplay = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'
+$script:GuidConLock = '8ec4b3a5-6868-48c2-be75-4f3044be88a7'
+$script:GuidSleep   = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+$script:GuidHiber   = '9d7815a6-7ee4-497e-8888-515a05f02364'
+$script:NoneLine    = '[INFO] Power policy: none controls display off, display off while locked, sleep or hibernate.'
+
+function Get-PDLogMatches { param([string]$Pattern) return @($script:LogLines | Where-Object { $_ -like $Pattern }) }
+function Get-PDLocalText { param([datetime]$Utc, [switch]$Seconds) return (Format-PDLocalTime -Utc $Utc -NowUtc $script:Fake.Now -Seconds:$Seconds) }
+
+Add-TestCase 'P1' 'power policy at apply: none -> one INFO line; inactivity lock none; recorded in state.json' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:NoneLine }).Count ('none line; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Inactivity lock: none.').Count 'inactivity lock none'
+    Assert-Equal 0 (Get-PDLogMatches '*A power policy*').Count 'no per-setting lines'
+    $state = Read-PDTestState
+    Assert-Equal 'none' $state.PolicyFingerprint 'fingerprint'
+    Assert-Equal $script:Fake.Now (ConvertTo-PDUtcDate $state.LastCheckUtc) 'cursor starts at AppliedUtc'
+    Assert-Equal 0 ([int]$state.SleepCount) 'no sleep yet'
+    Assert-True ($null -eq $state.FirstSleepUtc) 'no first sleep'
+    # The first restore check, nothing changed: no policy line at all.
+    $script:LogLines = @()
+    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'restore check'
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'silent while unchanged'
+}
+
+Add-TestCase 'P2' 'power policy at apply: one WARNING per controlled setting with its value and source; never = INFO; plan policy; apply unaffected' {
+    New-PDFakeDevice -Extra @($script:Custom) -Active $script:Custom
+    $script:Fake.Policy = New-PDFakePolicy -Values @{
+        "$($script:GuidSleep)|AC"   = 900
+        "$($script:GuidSleep)|DC"   = 0
+        "$($script:GuidDisplay)|DC" = [int]-1
+        "$($script:GuidConLock)|AC" = 60
+        "$($script:GuidHiber)|AC"   = 'abc'
+    } -Mdm @('StandbyTimeoutPluggedIn', 'StandbyTimeoutOnBattery', 'HibernateTimeoutPluggedIn') -ActiveScheme '{381B4222-F694-41F0-9685-FF5BB260DF2E}' -Inactivity 900 -InactivityMdm $true
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied although a policy exists'
+    Assert-Equal $script:Temp $script:Fake.Active 'temporary plan active'
+    $log = $script:LogLines -join ' | '
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] A power policy controls Sleep (plugged in) = 900 s (source: Intune). It overrides keep-awake for that setting.' }).Count "sleep AC; log: $log"
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[INFO] A power policy controls Sleep (on battery) = never (source: Intune). That is the same value keep-awake sets.' }).Count 'sleep DC = never is INFO'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] A power policy controls Display off (on battery) = 4294967295 s (source: Group Policy or another tool). It overrides keep-awake for that setting.' }).Count 'DWORD read as unsigned; other source'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] A power policy controls Console lock display off (plugged in) = 60 s (source: Group Policy or another tool). It overrides keep-awake for that setting.' }).Count 'console lock'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] A power policy controls Hibernate (plugged in) with a value that is not a number (source: Intune). It may override keep-awake for that setting.' }).Count 'not a number'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] A power policy sets the active power plan = 381b4222-f694-41f0-9685-ff5bb260df2e (source: Group Policy or another tool). It can replace the temporary keep-awake plan.' }).Count 'plan policy'
+    Assert-Equal 5 (Get-PDLogMatches '`[WARNING`] A power policy*').Count 'one WARNING per controlled setting (and the plan)'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[INFO] Inactivity lock: 900 s (policy, source: Intune).' }).Count 'inactivity lock'
+    Assert-Equal 0 @($script:LogLines | Where-Object { $_ -ceq $script:NoneLine }).Count 'no none line'
+    $fp = (Read-PDTestState).PolicyFingerprint
+    Assert-True ($fp -cmatch '^[A-Za-z0-9=/,.-]+$') "fingerprint shape: $fp"
+    Assert-True ($fp.Contains('S2A=900/I') -and $fp.Contains('S0D=4294967295/O') -and $fp.Contains('S3A=x/I') -and $fp.Contains('P=381b4222-f694-41f0-9685-ff5bb260df2e/O')) "fingerprint content: $fp"
+
+    # Inactivity lock without Intune, and a plan value that is not a GUID.
+    New-PDFakeDevice
+    $script:Fake.Policy = New-PDFakePolicy -Inactivity 600 -ActiveScheme "x`r`ny"
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[INFO] Inactivity lock: 600 s (policy).' }).Count 'inactivity, other source'
+    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] A power policy sets the active power plan = a value that is not a plan GUID (source: Group Policy or another tool)*').Count 'plan value not echoed'
+
+    # Unreadable at apply: one WARNING, apply still succeeds.
+    New-PDFakeDevice
+    $script:Fake.PolicyThrows = $true
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied with an unreadable policy'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] The power policy could not be read (UnauthorizedAccessException); it is not known whether a power policy overrides keep-awake.' }).Count 'unreadable warning'
+    Assert-Equal 'unreadable' (Read-PDTestState).PolicyFingerprint 'unreadable recorded'
+}
+
+Add-TestCase 'P3' 'power policy between restore checks: one WARNING when it appears, silence while unchanged, one line for each later change' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied (no policy)'
+    $tick = { $script:LogLines = @(); $script:Fake.Now = $script:Fake.Now.AddMinutes(10); Assert-Equal 0 (Invoke-PDEspRestore) 'restore check'; Assert-Equal $script:Temp $script:Fake.Active 'still awake' }
+
+    & $tick
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'unchanged: silent'
+
+    $script:Fake.Policy = New-PDFakePolicy -Values @{ "$($script:GuidSleep)|AC" = 900 } -Mdm @('StandbyTimeoutPluggedIn')
+    & $tick
+    $lines = @(Get-PDLogMatches '*olicy*')
+    Assert-Equal 1 $lines.Count ('one line: ' + ($script:LogLines -join ' | '))
+    Assert-Equal '[WARNING] Power policy changed: Sleep (plugged in) = 900 s (source: Intune). A policy value other than never overrides keep-awake for that setting.' $lines[0] 'change line'
+    Assert-Equal 'S2A=900/I' (Read-PDTestState).PolicyFingerprint 'new fingerprint saved'
+
+    & $tick
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'unchanged again: silent'
+    & $tick
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'still silent'
+
+    $script:Fake.Policy = New-PDFakePolicy
+    & $tick
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] Power policy changed: none controls display off, display off while locked, sleep or hibernate now.' }).Count 'policy gone'
+
+    $script:Fake.PolicyThrows = $true
+    & $tick
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] Power policy changed: it could not be read (UnauthorizedAccessException).' }).Count 'unreadable once'
+    & $tick
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'still unreadable: silent'
+}
+
+Add-TestCase 'P4' 'sleep events between checks: WARNING per sleep, INFO per wake, counter, cursor advance, no double count at the boundary' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    $check1 = $t0.AddMinutes(10)
+    $cursor1 = $check1.AddSeconds(-5)
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5) -Reason 'Idle Timeout'
+    Add-PDFakeEvent -Id 507 -AtUtc $t0.AddMinutes(7) -Reason 'Input Keyboard'
+    Add-PDFakeEvent -Id 42 -AtUtc $cursor1 -Reason 'Hibernate from Sleep - Standby Battery Budget Exceeded'
+    Add-PDFakeEvent -Id 1 -AtUtc $cursor1.AddSeconds(2) -Reason 'Unknown' -Provider 'Microsoft-Windows-Power-Troubleshooter'
+    # Before the apply: never counted.
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(-3) -Reason 'Lid'
+
+    $script:LogLines = @()
+    $script:Fake.Now = $check1
+    Assert-Equal 0 (Invoke-PDEspRestore) 'check 1'
+    Assert-Equal $script:Temp $script:Fake.Active 'decision unchanged: still awake'
+    $log = $script:LogLines -join ' | '
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] The device went to sleep at $(Get-PDLocalText $t0.AddMinutes(5) -Seconds) (Modern Standby, reason: Idle Timeout) while keep-awake was active." }).Count "506 line; log: $log"
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] The device woke at $(Get-PDLocalText $t0.AddMinutes(7) -Seconds) (Modern Standby ended, reason: Input Keyboard)." }).Count '507 line'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] The device went to sleep at $(Get-PDLocalText $cursor1 -Seconds) (sleep, reason: Hibernate from Sleep - Standby Battery Budget Exceeded) while keep-awake was active." }).Count '42 at the boundary is counted now'
+    Assert-Equal 0 (Get-PDLogMatches '*resumed from sleep*').Count 'an event after the cursor waits for the next check'
+    Assert-Equal 0 (Get-PDLogMatches '*reason: Lid*').Count 'an event before the apply is not counted'
+    Assert-Equal 1 @($script:Fake.EventQueries | Where-Object { $_ -ceq "Microsoft-Windows-Kernel-Power|$(ConvertTo-PDIsoUtc -Date $t0)" }).Count 'first read starts at AppliedUtc'
+    $state = Read-PDTestState
+    Assert-Equal 2 ([int]$state.SleepCount) 'two sleeps'
+    Assert-Equal $t0.AddMinutes(5) (ConvertTo-PDUtcDate $state.FirstSleepUtc) 'first sleep time'
+    Assert-Equal $cursor1 (ConvertTo-PDUtcDate $state.LastCheckUtc) 'cursor = 5 s before the check'
+
+    $script:LogLines = @()
+    $script:Fake.EventQueries.Clear()
+    $script:Fake.Now = $t0.AddMinutes(20)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'check 2'
+    Assert-Equal 1 @($script:Fake.EventQueries | Where-Object { $_ -ceq "Microsoft-Windows-Power-Troubleshooter|$(ConvertTo-PDIsoUtc -Date $cursor1)" }).Count 'second read starts at the cursor'
+    Assert-Equal 0 (Get-PDLogMatches '*went to sleep*').Count ('nothing counted twice: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] The device woke at $(Get-PDLocalText $cursor1.AddSeconds(2) -Seconds) (resumed from sleep, reason: Unknown)." }).Count 'Power-Troubleshooter wake'
+    $state = Read-PDTestState
+    Assert-Equal 2 ([int]$state.SleepCount) 'still two'
+    Assert-Equal $t0.AddMinutes(20).AddSeconds(-5) (ConvertTo-PDUtcDate $state.LastCheckUtc) 'cursor advanced'
+
+    # A check with nothing new: no line, state.json not rewritten.
+    $before = [System.IO.File]::ReadAllText((Join-Path $script:PDWorkFolder 'state.json'))
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(30)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'check 3'
+    Assert-Equal 0 @($script:LogLines | Where-Object { ($_ -clike '*The device went*') -or ($_ -clike '*The device woke*') }).Count 'nothing new'
+    Assert-Equal $before ([System.IO.File]::ReadAllText((Join-Path $script:PDWorkFolder 'state.json'))) 'state.json not rewritten when nothing changed'
+
+    # Sleep after that: counted from the saved cursor (the window simply grows).
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(33) -Reason 'Idle Timeout'
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(40)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'check 4'
+    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*').Count 'one new sleep'
+    Assert-Equal 3 ([int](Read-PDTestState).SleepCount) 'three'
+    Assert-Equal $t0.AddMinutes(5) (ConvertTo-PDUtcDate (Read-PDTestState).FirstSleepUtc) 'first sleep kept'
+}
+
+Add-TestCase 'P5' 'event read failure: one WARNING, cursor not advanced, restore decision unchanged; the next check reads the period again' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5)
+    $script:Fake.EventsThrow = $true
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'exit code unchanged'
+    Assert-Equal $script:Temp $script:Fake.Active 'still awake'
+    Assert-True ($null -ne $script:Fake.Task) 'task kept'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] Sleep and wake events could not be read from the System log (InvalidOperationException); the next check reads them again.' }).Count ('warning; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 (Get-PDLogMatches '*Keeping the device awake*').Count 'decision logged as usual'
+    $state = Read-PDTestState
+    Assert-Equal $t0 (ConvertTo-PDUtcDate $state.LastCheckUtc) 'cursor not advanced'
+    Assert-Equal 0 ([int]$state.SleepCount) 'nothing counted'
+
+    $script:Fake.EventsThrow = $false
+    $script:Fake.EventQueries.Clear()
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(20)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'next check'
+    Assert-Equal 2 @($script:Fake.EventQueries | Where-Object { $_ -like "*|$(ConvertTo-PDIsoUtc -Date $t0)" }).Count 'both providers read again from the old cursor'
+    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*').Count 'the missed sleep is reported now'
+    Assert-Equal 1 ([int](Read-PDTestState).SleepCount) 'counted once'
+}
+
+Add-TestCase 'P6' 'summary at restore: 0 and N sleeps, every reason (setup finished, -Force, -Remove, forced mode), before cleanup' {
+    # 0 sleeps, account setup finished.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(22)
+    $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1))
+    Assert-Equal 0 (Invoke-PDEspRestore) 'restored'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'setup finished'
+    $summary = "[INFO] Keep-awake was active from $(Get-PDLocalText $t0) to $(Get-PDLocalText $t0.AddMinutes(22)) (local time); the device did not sleep."
+    $lines = @($script:LogLines)
+    $iSummary = [array]::IndexOf($lines, $summary)
+    Assert-True ($iSummary -ge 0) ('summary; log: ' + ($lines -join ' | '))
+    Assert-True ([array]::IndexOf($lines, '[INFO] Restoring: account setup finished.') -lt $iSummary) 'after the Restoring line'
+    $iRemoved = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -like '*Keep-awake removed*') { $iRemoved = $i } }
+    Assert-True ($iSummary -lt $iRemoved) 'before cleanup'
+
+    # N sleeps, -Force: the final read in that run counts the last one too.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5)
+    Add-PDFakeEvent -Id 507 -AtUtc $t0.AddMinutes(6) -Reason 'Input Keyboard'
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(14)
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'check'
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(16)
+    Assert-Equal 0 (Invoke-PDEspRestore -Force) 'forced restore'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why '-Force'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] Keep-awake was active from $(Get-PDLocalText $t0) to $(Get-PDLocalText $t0.AddMinutes(16)) (local time); the device went to sleep 2 time(s), first at $(Get-PDLocalText $t0.AddMinutes(5) -Seconds)." }).Count ('N summary; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*').Count 'the last sleep was read in the final run'
+
+    # -Remove (platform script) and forced mode (days limit): one summary each.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $script:LogLines = @()
+    Assert-Equal 0 (Invoke-PDEspKeepAwakeMain -Remove) '-Remove'
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Keep-awake was active from *the device did not sleep.').Count '-Remove summary'
+
+    New-PDFakeDevice
+    $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1))
+    Assert-Equal 0 (Invoke-PDTestApply -Force) 'forced apply'
+    $script:LogLines = @()
+    $script:Fake.Now = $script:Fake.Now.AddDays(30).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'days limit'
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Keep-awake was active from ????-??-?? ??:?? to ??:?? (local time); the device did not sleep.').Count ('forced-mode summary with the start date; log: ' + ($script:LogLines -join ' | '))
+
+    # Not restoring: no summary.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $script:LogLines = @()
+    Assert-Equal 0 (Invoke-PDEspRestore) 'waiting'
+    Assert-Equal 0 (Get-PDLogMatches '*Keep-awake was active*').Count 'no summary while waiting'
+}
+
+Add-TestCase 'P7' 'state.json: the current shape (without the new fields) loads; invalid new fields are ignored, never invalidate the state' {
+    New-PDFakeDevice
+    [void][System.IO.Directory]::CreateDirectory($script:PDWorkFolder)
+    $good = @{ OriginalSchemeGuid = $script:Custom; TempSchemeGuid = $script:Temp; AppliedUtc = '2026-12-11T10:20:30Z'; FirstUserSeenUtc = $null; KeepAwakeHours = 8; MaxDays = 30; DeployMode = 'X'; SourceCommit = 'y'; Forced = $false }
+    $applied = ConvertTo-PDUtcDate '2026-12-11T10:20:30Z'
+    $s = ConvertTo-PDEspState ([pscustomobject]$good)
+    Assert-True ($null -ne $s) 'current shape loads'
+    Assert-Equal $applied $s.LastCheckUtc 'LastCheckUtc defaults to AppliedUtc'
+    Assert-Equal 0 $s.SleepCount 'SleepCount 0'
+    Assert-True ($null -eq $s.FirstSleepUtc) 'FirstSleepUtc null'
+    Assert-True ($null -eq $s.PolicyFingerprint) 'PolicyFingerprint null'
+
+    $valid = @{} + $good
+    $valid['LastCheckUtc'] = '2026-12-11T11:00:00Z'; $valid['SleepCount'] = 3; $valid['FirstSleepUtc'] = '2026-12-11T10:40:00Z'; $valid['PolicyFingerprint'] = 'S2A=900/I,P=x/O'
+    $s = ConvertTo-PDEspState ([pscustomobject]$valid)
+    Assert-Equal (ConvertTo-PDUtcDate '2026-12-11T11:00:00Z') $s.LastCheckUtc 'valid cursor kept'
+    Assert-Equal 3 $s.SleepCount 'valid count kept'
+    Assert-Equal (ConvertTo-PDUtcDate '2026-12-11T10:40:00Z') $s.FirstSleepUtc 'valid first sleep kept'
+    Assert-Equal 'S2A=900/I,P=x/O' $s.PolicyFingerprint 'valid fingerprint kept'
+
+    $invalid = @(
+        @{ Field = 'LastCheckUtc'; Value = 'yesterday'; Default = $applied }, @{ Field = 'LastCheckUtc'; Value = 5; Default = $applied },
+        @{ Field = 'LastCheckUtc'; Value = '2026-12-10T00:00:00Z'; Default = $applied },
+        @{ Field = 'SleepCount'; Value = -1; Default = 0 }, @{ Field = 'SleepCount'; Value = 'many'; Default = 0 }, @{ Field = 'SleepCount'; Value = 1.5; Default = 0 },
+        @{ Field = 'SleepCount'; Value = $true; Default = 0 }, @{ Field = 'SleepCount'; Value = 2000000; Default = 0 },
+        @{ Field = 'FirstSleepUtc'; Value = 'x'; Default = $null }, @{ Field = 'FirstSleepUtc'; Value = 7; Default = $null },
+        @{ Field = 'PolicyFingerprint'; Value = "S2A=900/I`r`nForged"; Default = $null }, @{ Field = 'PolicyFingerprint'; Value = 5; Default = $null },
+        @{ Field = 'PolicyFingerprint'; Value = ('x' * 700); Default = $null }, @{ Field = 'PolicyFingerprint'; Value = 'has space'; Default = $null },
+        @{ Field = 'PolicyFingerprint'; Value = ''; Default = $null }
+    )
+    foreach ($case in $invalid) {
+        $o = @{} + $valid
+        $o[$case.Field] = $case.Value
+        $s = ConvertTo-PDEspState ([pscustomobject]$o)
+        $label = "$($case.Field) = '$($case.Value)'"
+        Assert-True ($null -ne $s) "$label : the state stays valid"
+        if ($null -eq $case.Default) { Assert-True ($null -eq $s.($case.Field)) "$label : ignored" } else { Assert-Equal $case.Default $s.($case.Field) "$label : ignored" }
+        Assert-Equal $script:Custom $s.OriginalSchemeGuid "$label : the rest is intact"
+    }
+
+    # A state.json written by the current code (nine fields) on disk: loads, and a restore check
+    # logs the full policy picture once (none was recorded), then stays silent.
+    $legacy = [ordered]@{ OriginalSchemeGuid = $script:Balanced; TempSchemeGuid = $script:Temp; AppliedUtc = (ConvertTo-PDIsoUtc -Date $script:Fake.Now); FirstUserSeenUtc = $null; KeepAwakeHours = 8; MaxDays = 30; DeployMode = 'X'; SourceCommit = 'y'; Forced = $false }
+    New-PDFakeDevice -Extra @($script:Temp) -Active $script:Temp
+    $script:Fake.Task = 'task'
+    [void][System.IO.Directory]::CreateDirectory($script:PDWorkFolder)
+    [System.IO.File]::WriteAllText((Join-Path $script:PDWorkFolder 'state.json'), ($legacy | ConvertTo-Json))
+    $read = Read-PDEspState
+    Assert-True ($null -ne $read) 'current shape on disk loads'
+    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'restore check on the current shape'
+    Assert-Equal $script:Temp $script:Fake.Active 'still awake'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:NoneLine }).Count 'full picture once'
+    $raw = [System.IO.File]::ReadAllText((Join-Path $script:PDWorkFolder 'state.json'))
+    Assert-True ($raw -match '"PolicyFingerprint":\s+"none"') 'fingerprint added'
+    Assert-True ($raw -match '"SleepCount":\s+0') 'count added'
+    $script:LogLines = @()
+    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'next check'
+    Assert-Equal 0 (Get-PDLogMatches '*olicy*').Count 'silent'
+
+    # Round trip of every new field.
+    $read = Read-PDEspState
+    $read.SleepCount = 4; $read.FirstSleepUtc = $read.AppliedUtc.AddMinutes(3); $read.LastCheckUtc = $read.AppliedUtc.AddMinutes(9); $read.PolicyFingerprint = 'S0A=60/O'
+    Assert-True (Write-PDEspState -State $read) 'written'
+    $back = Read-PDEspState
+    Assert-Equal 4 $back.SleepCount 'count'
+    Assert-Equal $read.FirstSleepUtc $back.FirstSleepUtc 'first sleep'
+    Assert-Equal $read.LastCheckUtc $back.LastCheckUtc 'cursor'
+    Assert-Equal 'S0A=60/O' $back.PolicyFingerprint 'fingerprint'
+}
+
+Add-TestCase 'P8' 'restore on IsSyncDone still happens when the event read, the policy read, or both throw' {
+    foreach ($how in @('events', 'policy', 'both')) {
+        New-PDFakeDevice -Extra @($script:Custom) -Active $script:Custom
+        Assert-Equal 0 (Invoke-PDTestApply) "$how : applied"
+        $t0 = $script:Fake.Now
+        if ($how -ne 'policy') { $script:Fake.EventsThrow = $true }
+        if ($how -ne 'events') { $script:Fake.PolicyThrows = $true }
+        $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1))
+        $script:LogLines = @()
+        $script:Fake.Now = $t0.AddMinutes(10)
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : exit code"
+        Assert-PDDeviceRestored -ExpectedActive $script:Custom -Why "$how throws"
+        Assert-Equal 1 (Get-PDLogMatches '*Restoring: account setup finished*').Count "$how : reason"
+        Assert-Equal 1 (Get-PDLogMatches '*Keep-awake was active from*').Count "$how : summary"
+        if ($how -ne 'policy') {
+            Assert-Equal 1 (Get-PDLogMatches "*the device did not sleep. The System log could not be read in this check, so sleep after $(Get-PDLocalText $t0 -Seconds) is not counted.").Count "$how : summary says the count is incomplete"
+        }
+    }
+}
+
+Add-TestCase 'P9' 'state.json cannot be updated: WARNING, decision unchanged; the next check counts the same sleep once' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    $statePath = Join-Path $script:PDWorkFolder 'state.json'
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5)
+    (Get-Item -LiteralPath $statePath).Attributes = 'ReadOnly'
+    try {
+        $script:LogLines = @()
+        $script:Fake.Now = $t0.AddMinutes(10)
+        Assert-Equal 0 (Invoke-PDEspRestore) 'exit code'
+        Assert-Equal $script:Temp $script:Fake.Active 'still awake'
+        Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The sleep count and power policy record could not be saved in state.json*').Count ('warning; log: ' + ($script:LogLines -join ' | '))
+        Assert-Equal 0 ([int](Read-PDTestState).SleepCount) 'nothing saved'
+    } finally {
+        (Get-Item -LiteralPath $statePath).Attributes = 'Normal'
+    }
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(20)
+    $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1))
+    Assert-Equal 0 (Invoke-PDEspRestore) 'restore'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'after a failed save'
+    Assert-Equal 1 (Get-PDLogMatches '*the device went to sleep 1 time(s)*').Count ('counted once; log: ' + ($script:LogLines -join ' | '))
+}
+
+Add-TestCase 'P10' 'event conversion: English reasons, other languages, no message, other events ignored, text made safe; local time format' {
+    Reset-PDTestConstants
+    $at = [DateTime]::SpecifyKind([datetime]'2026-12-11T12:09:51', [DateTimeKind]::Utc)
+    $e = ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 506 -AtUtc $at -Reason 'Idle Timeout')
+    Assert-Equal 'Sleep' $e.Kind '506 kind'
+    Assert-Equal 'Modern Standby' $e.What '506 what'
+    Assert-Equal 'Idle Timeout' $e.Reason '506 reason'
+    Assert-Equal $at $e.TimeUtc 'time in UTC'
+    Assert-Equal ([DateTimeKind]::Utc) $e.TimeUtc.Kind 'UTC kind'
+    Assert-Equal 'Hibernate from Sleep - Standby Battery Budget Exceeded' (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 42 -AtUtc $at -Reason 'Hibernate from Sleep - Standby Battery Budget Exceeded')).Reason '42 reason'
+    Assert-Equal 'Wake' (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 507 -AtUtc $at -Reason 'Power Button')).Kind '507 kind'
+    $pt = ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 1 -AtUtc $at -Reason 'Unknown' -Provider 'Microsoft-Windows-Power-Troubleshooter')
+    Assert-Equal 'Wake' $pt.Kind 'Power-Troubleshooter kind'
+    Assert-Equal 'Unknown' $pt.Reason 'wake source'
+    $other = ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 506 -AtUtc $at -Message "Das System wechselt in den modernen Standbymodus.`r`n`r`nGrund: Leerlauftimeout.")
+    Assert-Equal 'Das System wechselt in den modernen Standbymodus. Grund: Leerlauftimeout.' $other.Reason 'another language: the trimmed message'
+    Assert-Equal 'reason code 12' (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 506 -AtUtc $at -Message '')).Reason 'no message: reason code from the event data'
+    $long = ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 506 -AtUtc $at -Message ("Line one`r`n`tline two $([char]0x200E)" + ('y' * 300)))
+    Assert-True ($long.Reason.Length -le 160) 'at most 160 characters'
+    Assert-True ($long.Reason -notmatch '[\r\n\t]' -and $long.Reason -notmatch [string][char]0x200E) 'no control or format characters'
+    Assert-True ($null -eq (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 41 -AtUtc $at))) 'Kernel-Power 41 ignored'
+    Assert-True ($null -eq (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 1 -AtUtc $at))) 'Kernel-Power 1 ignored'
+    Assert-True ($null -eq (ConvertTo-PDPowerEvent -Record (New-PDFakeEvent -Id 506 -AtUtc $at -Provider 'Other'))) 'another provider ignored'
+    Assert-True ($null -eq (ConvertTo-PDPowerEvent -Record $null)) 'null'
+
+    $now = [DateTime]::SpecifyKind([datetime]'2026-12-11T12:30:00', [DateTimeKind]::Utc)
+    $same = $now.AddMinutes(-20)
+    if ($same.ToLocalTime().Date -eq $now.ToLocalTime().Date) {
+        Assert-True ((Format-PDLocalTime -Utc $same -NowUtc $now -Seconds) -cmatch '^\d{2}:\d{2}:\d{2}$') 'today: HH:mm:ss'
+        Assert-Equal $same.ToLocalTime().ToString('HH:mm', [System.Globalization.CultureInfo]::InvariantCulture) (Format-PDLocalTime -Utc $same -NowUtc $now) 'today: HH:mm local'
+    }
+    Assert-True ((Format-PDLocalTime -Utc $now.AddDays(-2) -NowUtc $now) -cmatch '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$') 'another day: with the date'
+    Assert-Equal 4294967295 (ConvertTo-PDPolicyNumber ([int]-1)) 'DWORD unsigned'
+    Assert-Equal 900 (ConvertTo-PDPolicyNumber '900') 'numeric text'
+    Assert-True ($null -eq (ConvertTo-PDPolicyNumber ([byte[]]@(1, 2)))) 'binary is not a number'
+}
+
+Add-TestCase 'P11' 'this device, read only: the shipped event and policy readers run on this engine (Get-WinEvent, registry reads)' {
+    Reset-PDTestConstants
+    $names = @('Get-PDPowerEventRecords', 'Get-PDPowerPolicySnapshot')
+    $defs = @($script:TemplateFunctions | Where-Object { $names -ccontains $_.Name })
+    Assert-Equal 2 $defs.Count 'shipped readers found'
+    $result = & {
+        foreach ($def in $defs) { . ([scriptblock]::Create($def.Extent.Text)) }
+        $now = [DateTime]::UtcNow
+        $recent = Get-PDPowerEventsSince -AfterUtc $now.AddDays(-14) -UntilUtc $now
+        $future = Get-PDPowerEventsSince -AfterUtc $now.AddYears(5) -UntilUtc $now.AddYears(6)
+        # The UTC window is honored: same events as a direct query with a local StartTime (the form
+        # Get-WinEvent expects), cut at the same UTC instant.
+        $after = $now.AddDays(-2)
+        $window = Get-PDPowerEventsSince -AfterUtc $after -UntilUtc $now
+        $direct = @()
+        foreach ($q in @(@{ P = 'Microsoft-Windows-Kernel-Power'; Id = @(506, 507, 42) }, @{ P = 'Microsoft-Windows-Power-Troubleshooter'; Id = @(1) })) {
+            $direct += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $q.P; Id = $q.Id; StartTime = $after.ToLocalTime().AddHours(-2) } -ErrorAction SilentlyContinue | Where-Object { ($_.TimeCreated.ToUniversalTime() -gt $after) -and ($_.TimeCreated.ToUniversalTime() -le $now) })
+        }
+        $snapshot = Get-PDPowerPolicySnapshot
+        $policy = Get-PDPowerPolicyResult
+        [pscustomobject]@{ Recent = $recent; Future = $future; Window = $window; DirectCount = $direct.Count; Snapshot = $snapshot; Policy = $policy }
+    }
+    if (-not $result.Window.Truncated) {
+        Assert-Equal $result.DirectCount @($result.Window.Events).Count 'the UTC window matches a direct local-time query'
+    }
+    $events = @($result.Recent.Events)
+    for ($i = 0; $i -lt $events.Count; $i++) {
+        Assert-True (@('Sleep', 'Wake') -contains $events[$i].Kind) "event $i kind"
+        Assert-True (-not [string]::IsNullOrWhiteSpace($events[$i].Reason)) "event $i reason"
+        Assert-Equal ([DateTimeKind]::Utc) $events[$i].TimeUtc.Kind "event $i UTC"
+        if ($i -gt 0) { Assert-True ($events[$i].TimeUtc -ge $events[$i - 1].TimeUtc) "event $i in order" }
+    }
+    Write-Host ("      (this device: {0} sleep/wake event(s) in 14 days, {1} in 2 days; policy fingerprint '{2}')" -f $events.Count, $result.DirectCount, $result.Policy.Fingerprint) -ForegroundColor DarkGray
+    Assert-Equal 0 @($result.Future.Events).Count 'no events found is not an error'
+    Assert-Equal 8 @($result.Snapshot.Settings.Keys).Count 'eight setting values looked up'
+    Assert-True $result.Policy.Ok 'the policy registry is readable'
+    Assert-True ($result.Policy.Fingerprint -cmatch '^[A-Za-z0-9=/,.-]{1,600}$') 'fingerprint shape'
 }
 
 # ---------------------------------------------------------------------------
