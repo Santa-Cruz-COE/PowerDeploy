@@ -101,16 +101,20 @@
         ActivePowerScheme), HKLM\SOFTWARE\Microsoft\PolicyManager\current\device (Intune) and
         HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System (InactivityTimeoutSecs).
         Restore checks log "Power policy changed: ..." only when the picture differs from the
-        last check.
-      - Sleep. Each restore check reads the System log since the last check: Kernel-Power 506
-        (entering Modern Standby) and 42 (entering sleep) are logged as WARNING "The device went to
-        sleep at <time> (...) while keep-awake was active."; Kernel-Power 507 and
-        Power-Troubleshooter 1 (woke) as INFO. The task does not run while the device sleeps; the
-        first run after it wakes reports the events. When keep-awake ends, one summary line:
-        "Keep-awake was active from <time> to <time> (local time); the device did not sleep." or
-        "...; the device went to sleep <n> time(s), first at <time>."
-      state.json keeps LastCheckUtc, SleepCount, FirstSleepUtc and PolicyFingerprint for these
-      checks only; a missing or invalid value there is ignored.
+        last check (INFO when no policy is left or every value is never, else WARNING).
+      - Sleep. Each restore check that keeps the device awake reads the System log since the last
+        check: Kernel-Power 506 (entering Modern Standby) and 42 (entering sleep) are logged as
+        WARNING "The device went to sleep at <time> (...) while keep-awake was active.";
+        Kernel-Power 507 and Power-Troubleshooter 1 (woke) as INFO. The task does not run while the
+        device sleeps; the first run after it wakes reports the events. More events than one check
+        reads are read by the next check; a clock that moved backwards is logged as a WARNING.
+        When keep-awake has been removed (the event log is read only after that, so it can never
+        delay a restore), one summary line: "Keep-awake was active from <time> to <time> (local
+        time); the device did not sleep." or "...; the device went to sleep <n> time(s), first at
+        <time>.", or "no sleep was recorded" plus the reason when part of the period could not be
+        checked.
+      state.json keeps LastCheckUtc, SleepCount, FirstSleepUtc, PolicyFingerprint and
+      SleepCheckGap for these checks only; a missing or invalid value there is ignored.
 
     Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
     1 = not elevated, or anything failed (whatever this run changed was undone).
@@ -199,9 +203,12 @@ function Initialize-PDEspConstants {
     $script:PDInactivityKey           = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
     $script:PDPolicyFingerprintPattern = '^[A-Za-z0-9=/,.-]{1,600}\z'
 
-    # Sleep detection (read only, for the log): System log events read per check, at most this many
-    # per provider.
-    $script:PDPowerEventMax = 100
+    # Sleep detection (read only, for the log): one read returns at most PDPowerEventMax events per
+    # provider; a restore check repeats the read up to PDPowerEventMaxRounds times to catch up, the
+    # final read after keep-awake was removed up to PDPowerEventMaxRoundsFinal times.
+    $script:PDPowerEventMax            = 100
+    $script:PDPowerEventMaxRounds      = 5
+    $script:PDPowerEventMaxRoundsFinal = 20
 }
 
 # ---------------------------------------------------------------------------
@@ -537,25 +544,29 @@ function Get-PDPowerPolicySnapshot {
     }
 }
 
-# System log records of one provider (READ ONLY), oldest first, at most $script:PDPowerEventMax,
-# logged at or after StartTime (UTC; a Local time is taken as it is). None found (or the provider is
-# not registered on this device): empty. Any other failure throws (the caller logs it and retries on
-# the next check).
-# Get-WinEvent reads StartTime as LOCAL time whatever its DateTimeKind (checked on Windows PowerShell
-# 5.1 and PowerShell 7: a UTC StartTime skips the hours of the UTC offset), so it gets local time,
-# one hour early so the repeated hour at the end of daylight saving time cannot skip events. The
-# caller keeps only events later than its UTC cursor.
+# System log records of one provider (READ ONLY) logged after AfterUtc and at or before UntilUtc,
+# oldest first, at most $script:PDPowerEventMax. None found (or the provider is not registered on
+# this device): empty. Any other failure throws (the caller logs it and retries on the next check).
+# The time window is an XPath filter on the event's UTC SystemTime, so it is exact: the StartTime key
+# of -FilterHashtable is read as LOCAL time whatever its DateTimeKind, to the whole second (checked
+# on Windows PowerShell 5.1 and PowerShell 7), which would need a look-back (daylight saving time)
+# whose records would use up the per-read limit.
 function Get-PDPowerEventRecords {
     param(
         [Parameter(Mandatory = $true)][string]$ProviderName,
         [Parameter(Mandatory = $true)][int[]]$Id,
-        [Parameter(Mandatory = $true)][datetime]$StartTime
+        [Parameter(Mandatory = $true)][datetime]$AfterUtc,
+        [Parameter(Mandatory = $true)][datetime]$UntilUtc
     )
-    $start = $StartTime
-    if ($start.Kind -ne [DateTimeKind]::Local) { $start = ([DateTime]::SpecifyKind($start, [DateTimeKind]::Utc)).ToLocalTime() }
-    $start = $start.AddHours(-1)
+    if ($ProviderName -cnotmatch '^[A-Za-z0-9-]{1,100}\z') { throw (New-Object System.ArgumentException 'provider name') }
+    $format = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'"
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $from = ([DateTime]::SpecifyKind($AfterUtc, [DateTimeKind]::Utc)).ToString($format, $culture)
+    $to = ([DateTime]::SpecifyKind($UntilUtc, [DateTimeKind]::Utc)).ToString($format, $culture)
+    $ids = (@($Id) | ForEach-Object { 'EventID=' + [int]$_ }) -join ' or '
+    $xpath = "*[System[Provider[@Name='$ProviderName'] and ($ids) and TimeCreated[@SystemTime>'$from' and @SystemTime<='$to']]]"
     try {
-        return @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $ProviderName; Id = $Id; StartTime = $start } -MaxEvents $script:PDPowerEventMax -Oldest -ErrorAction Stop)
+        return @(Get-WinEvent -LogName 'System' -FilterXPath $xpath -MaxEvents $script:PDPowerEventMax -Oldest -ErrorAction Stop)
     } catch {
         $errorId = [string]$_.FullyQualifiedErrorId
         if (($errorId -like 'NoMatchingEventsFound*') -or ($errorId -like 'NoMatchingProvidersFound*')) { return @() }
@@ -1047,20 +1058,23 @@ function ConvertTo-PDEspState {
 
         # Logging-only fields (sleep detection, power policy). Missing (state written before they
         # existed) or invalid = the default. They never make the state invalid: an invalid state ends
-        # keep-awake through the best-effort cleanup.
+        # keep-awake through the best-effort cleanup. The times may be earlier than AppliedUtc (the
+        # clock can move backwards during setup; see Invoke-PDSleepCheck).
         $lastCheck = $applied
         $sleepCount = 0
         $firstSleep = $null
         $fingerprint = $null
+        $gap = $false
         try {
             $value = ConvertTo-PDUtcDate $Object.LastCheckUtc
-            if (($null -ne $value) -and ($value -ge $applied)) { $lastCheck = $value }
+            if ($null -ne $value) { $lastCheck = $value }
             $value = ConvertTo-PDInt64OrNull $Object.SleepCount
             if (($null -ne $value) -and ($value -ge 0) -and ($value -le 1000000)) { $sleepCount = [int]$value }
             $value = ConvertTo-PDUtcDate $Object.FirstSleepUtc
-            if (($null -ne $value) -and ($value -ge $applied)) { $firstSleep = $value }
+            if ($null -ne $value) { $firstSleep = $value }
             $value = $Object.PolicyFingerprint
             if (($value -is [string]) -and ($value -cmatch $script:PDPolicyFingerprintPattern)) { $fingerprint = $value }
+            if ($Object.SleepCheckGap -is [bool]) { $gap = [bool]$Object.SleepCheckGap }
         } catch { }
 
         return [pscustomobject]@{
@@ -1077,6 +1091,7 @@ function ConvertTo-PDEspState {
             SleepCount         = $sleepCount
             FirstSleepUtc      = $firstSleep
             PolicyFingerprint  = $fingerprint
+            SleepCheckGap      = $gap
         }
     } catch {
         return $null
@@ -1097,8 +1112,9 @@ function Read-PDEspState {
     return (ConvertTo-PDEspState -Object $object)
 }
 
+# -Quiet: no ERROR line on failure (the logging-only sleep and policy fields log one WARNING instead).
 function Write-PDEspState {
-    param([Parameter(Mandatory = $true)][object]$State)
+    param([Parameter(Mandatory = $true)][object]$State, [switch]$Quiet)
     try {
         if (-not (Test-Path -LiteralPath $script:PDWorkFolder -PathType Container)) { return $false }
         $seen = $null
@@ -1124,12 +1140,13 @@ function Write-PDEspState {
             SleepCount         = [int]$State.SleepCount
             FirstSleepUtc      = $firstSleep
             PolicyFingerprint  = $fingerprint
+            SleepCheckGap      = ($State.SleepCheckGap -eq $true)
         }
         $json = $ordered | ConvertTo-Json
         [System.IO.File]::WriteAllText((Get-PDStatePath), $json, (New-Object System.Text.UTF8Encoding($false)))
         return $true
     } catch {
-        Write-Log "state.json could not be written ($($_.Exception.GetType().Name))." 'ERROR'
+        if (-not $Quiet) { Write-Log "state.json could not be written ($($_.Exception.GetType().Name))." 'ERROR' }
         return $false
     }
 }
@@ -1142,14 +1159,16 @@ function Write-PDEspState {
 # works. These checks only write log lines and logging-only fields in state.json. They never change
 # what keep-awake does, never fail a run, and never delay or block a restore.
 
-# Event and registry text made safe for one log line: control and format characters removed,
-# whitespace collapsed, at most 160 characters.
+# Event and registry text made safe for one log line: format characters (such as the left-to-right
+# marks inside event message dates) removed, control characters (line breaks, tabs) turned into
+# spaces, whitespace collapsed, and at most MaxLength characters (cut text ends with "..."; 0 = no
+# limit).
 function ConvertTo-PDLogText {
-    param([AllowNull()][object]$Text)
+    param([AllowNull()][object]$Text, [int]$MaxLength = 160)
     if ($null -eq $Text) { return '' }
-    $clean = (([string]$Text) -replace '[\p{Cc}\p{Cf}]', ' ') -replace '\s+', ' '
+    $clean = ((([string]$Text) -replace '\p{Cf}', '') -replace '\p{Cc}', ' ') -replace '\s+', ' '
     $clean = $clean.Trim()
-    if ($clean.Length -gt 160) { $clean = $clean.Substring(0, 157) + '...' }
+    if (($MaxLength -gt 3) -and ($clean.Length -gt $MaxLength)) { $clean = $clean.Substring(0, $MaxLength - 3).TrimEnd() + '...' }
     return $clean
 }
 
@@ -1290,14 +1309,20 @@ function Write-PDInactivityLockLine {
     Write-Log "Inactivity lock: $seconds s ($source)."
 }
 
-# Restore checks: one WARNING when the picture differs from the one recorded in state.json.
+# Restore checks: one line when the picture differs from the one recorded in state.json:
+# { Text; Level }. INFO when no policy is left or every policy value is never (harmless); WARNING
+# for anything that can override keep-awake, or when the policy cannot be read.
 function Format-PDPowerPolicyChange {
     param([Parameter(Mandatory = $true)][object]$Result)
-    if (-not $Result.Ok) { return "Power policy changed: it could not be read ($($Result.Error))." }
+    if (-not $Result.Ok) { return [pscustomobject]@{ Text = "Power policy changed: it could not be read ($($Result.Error))."; Level = 'WARNING' } }
     $findings = @($Result.Findings)
-    if ($findings.Count -eq 0) { return "Power policy changed: none controls display off, display off while locked, sleep or hibernate now." }
+    if ($findings.Count -eq 0) { return [pscustomobject]@{ Text = "Power policy changed: none controls display off, display off while locked, sleep or hibernate now."; Level = 'INFO' } }
     $parts = @($findings | ForEach-Object { Format-PDPowerPolicyFinding -Finding $_ })
-    return ("Power policy changed: " + ($parts -join '; ') + ". A policy value other than never overrides keep-awake for that setting.")
+    $harmful = @($findings | Where-Object { ($_.Key -eq 'P') -or ($null -eq $_.Value) -or ($_.Value -ne 0) })
+    if ($harmful.Count -eq 0) {
+        return [pscustomobject]@{ Text = ("Power policy changed: " + ($parts -join '; ') + ". That is the same value keep-awake sets."); Level = 'INFO' }
+    }
+    return [pscustomobject]@{ Text = ("Power policy changed: " + ($parts -join '; ') + ". A policy value other than never overrides keep-awake for that setting."); Level = 'WARNING' }
 }
 
 # One System log record as { TimeUtc; RecordId; Kind = Sleep | Wake; What; Reason }, or $null when
@@ -1324,14 +1349,16 @@ function ConvertTo-PDPowerEvent {
     $time = ConvertTo-PDUtcDate $Record.TimeCreated
     if ($null -eq $time) { return $null }
 
+    # The reason is taken from the WHOLE message, then shortened (a message can be longer than one
+    # log line, with the reason at its end).
     $message = ''
-    try { $message = ConvertTo-PDLogText $Record.Message } catch { $message = '' }
+    try { $message = ConvertTo-PDLogText $Record.Message -MaxLength 0 } catch { $message = '' }
     $reason = ''
     $found = [regex]::Match($message, '(?i)\b(?:Reason|Wake Source):\s*(.+?)\s*\.?\s*\z')
     if ($found.Success) {
         $reason = ConvertTo-PDLogText $found.Groups[1].Value
     } elseif ($message) {
-        $reason = $message
+        $reason = ConvertTo-PDLogText $message
     } else {
         try {
             $xml = [xml]$Record.ToXml()
@@ -1346,124 +1373,214 @@ function ConvertTo-PDPowerEvent {
     return [pscustomobject]@{ TimeUtc = $time; RecordId = $recordId; Kind = $kind; What = $what; Reason = $reason }
 }
 
-# Sleep and wake events with AfterUtc < time <= UntilUtc, oldest first: { Events; Truncated }.
-# Throws when the System log cannot be read.
+# The largest whole second strictly earlier than Utc.
+function Get-PDWholeSecondBefore {
+    param([Parameter(Mandatory = $true)][datetime]$Utc)
+    $whole = $Utc.AddTicks(-($Utc.Ticks % [TimeSpan]::TicksPerSecond))
+    if ($whole -eq $Utc) { $whole = $whole.AddSeconds(-1) }
+    return $whole
+}
+
+# Sleep and wake events with AfterUtc < time <= ReadUntilUtc, oldest first:
+# { Events; ReadUntilUtc; Complete; Lost }. Throws when the System log cannot be read.
+# Each provider's read returns at most $script:PDPowerEventMax records, oldest first. When a provider
+# fills that limit, its later records were not read, so ReadUntilUtc stops at the last whole second
+# before its last record: everything up to there was read, and the next read continues from there
+# (no event skipped, none counted twice). If the limit is filled within the first second after
+# AfterUtc, ReadUntilUtc still moves on by one second so reading always makes progress, and Lost
+# says that some events of that second were not read. Complete: everything up to UntilUtc was read.
 function Get-PDPowerEventsSince {
     param([Parameter(Mandatory = $true)][datetime]$AfterUtc, [Parameter(Mandatory = $true)][datetime]$UntilUtc)
-    $records = @()
-    $truncated = $false
+    $readUntil = $UntilUtc
+    $lost = $false
+    $converted = @()
     foreach ($query in @(
         @{ Provider = 'Microsoft-Windows-Kernel-Power'; Id = @(506, 507, 42) },
         @{ Provider = 'Microsoft-Windows-Power-Troubleshooter'; Id = @(1) }
     )) {
-        $batch = @(Get-PDPowerEventRecords -ProviderName $query.Provider -Id $query.Id -StartTime $AfterUtc)
-        if ($batch.Count -ge $script:PDPowerEventMax) { $truncated = $true }
-        $records += $batch
+        $batch = @(Get-PDPowerEventRecords -ProviderName $query.Provider -Id $query.Id -AfterUtc $AfterUtc -UntilUtc $UntilUtc)
+        $lastTime = $null
+        foreach ($record in $batch) {
+            $powerEvent = ConvertTo-PDPowerEvent -Record $record
+            if ($null -ne $powerEvent) { $converted += $powerEvent }
+            $time = ConvertTo-PDUtcDate $record.TimeCreated
+            if ($null -ne $time) { $lastTime = $time }
+        }
+        if ($batch.Count -ge $script:PDPowerEventMax) {
+            $boundary = $AfterUtc.AddSeconds(1)
+            if ($null -ne $lastTime) { $boundary = Get-PDWholeSecondBefore -Utc $lastTime }
+            if (($null -eq $lastTime) -or ($boundary -le $AfterUtc)) {
+                $boundary = $AfterUtc.AddSeconds(1)
+                $lost = $true
+            }
+            if ($boundary -lt $readUntil) { $readUntil = $boundary }
+        }
     }
-    $events = @()
-    foreach ($record in $records) {
-        $powerEvent = ConvertTo-PDPowerEvent -Record $record
-        if ($null -eq $powerEvent) { continue }
-        if (($powerEvent.TimeUtc -gt $AfterUtc) -and ($powerEvent.TimeUtc -le $UntilUtc)) { $events += $powerEvent }
+    $events = @($converted | Where-Object { ($_.TimeUtc -gt $AfterUtc) -and ($_.TimeUtc -le $readUntil) })
+    return [pscustomobject]@{
+        Events       = @($events | Sort-Object -Property TimeUtc, RecordId)
+        ReadUntilUtc = $readUntil
+        Complete     = ($readUntil -ge $UntilUtc)
+        Lost         = $lost
     }
-    return [pscustomobject]@{ Events = @($events | Sort-Object -Property TimeUtc, RecordId); Truncated = $truncated }
 }
 
 # Logs the sleep and wake events since the last check and counts sleep in the state (in memory).
-# Returns { ReadOk; Changed }. The cursor (LastCheckUtc) moves only after a successful read, to 5
-# seconds before now (whole seconds), so an event written a moment late is read next time; events
-# are counted only when later than the cursor, so none is counted twice.
+# Returns { ReadOk; Complete; Changed }.
+#   - The cursor (LastCheckUtc) moves only over what was actually read: to 5 seconds before now
+#     (whole seconds, so an event written a moment late is read next time), or, when a read filled
+#     the per-read limit, to the last fully read second. Reads repeat (at most MaxRounds) until they
+#     catch up; anything left is read by the next check. Only events later than the cursor are
+#     counted, so none is counted twice.
+#   - A cursor more than 2 minutes in the future means the clock moved backwards (for example a time
+#     sync during setup). That is logged once, the cursor is set back to AppliedUtc or 10 minutes
+#     before now (the later of the two that is not in the future), and SleepCheckGap is recorded so
+#     the summary does not claim that the device did not sleep.
 # The restore task does not run while the device sleeps, but the events persist in the System log,
 # so the first run after the device wakes reports them.
 function Invoke-PDSleepCheck {
-    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+    param(
+        [Parameter(Mandatory = $true)][object]$State,
+        [Parameter(Mandatory = $true)][datetime]$NowUtc,
+        [int]$MaxRounds = $script:PDPowerEventMaxRounds
+    )
+    if ($MaxRounds -lt 1) { $MaxRounds = 1 }
+    $changed = $false
     $after = $State.LastCheckUtc
     if ($null -eq $after) { $after = $State.AppliedUtc }
     $until = $NowUtc.AddTicks(-($NowUtc.Ticks % [TimeSpan]::TicksPerSecond)).AddSeconds(-5)
-    if ($until -le $after) { return [pscustomobject]@{ ReadOk = $true; Changed = $false } }
 
-    try {
-        $read = Get-PDPowerEventsSince -AfterUtc $after -UntilUtc $until
-    } catch {
-        Write-Log "Sleep and wake events could not be read from the System log ($($_.Exception.GetType().Name)); the next check reads them again." 'WARNING'
-        return [pscustomobject]@{ ReadOk = $false; Changed = $false }
+    if ($after -gt $until.AddMinutes(2)) {
+        $reset = $until.AddMinutes(-10)
+        $applied = $State.AppliedUtc
+        if (($null -ne $applied) -and ($applied -le $until) -and ($applied -gt $reset)) { $reset = $applied }
+        Write-Log "The clock moved backwards while keep-awake was active (last check: $(Format-PDLocalTime -Utc $after -NowUtc $NowUtc -Seconds); now: $(Format-PDLocalTime -Utc $NowUtc -NowUtc $NowUtc -Seconds)). Sleep is counted again from $(Format-PDLocalTime -Utc $reset -NowUtc $NowUtc -Seconds); sleep before that may be missing." 'WARNING'
+        $after = $reset
+        $State.LastCheckUtc = $reset
+        $State.SleepCheckGap = $true
+        $changed = $true
     }
+    if ($until -le $after) { return [pscustomobject]@{ ReadOk = $true; Complete = $true; Changed = $changed } }
 
-    $events = @($read.Events)
-    foreach ($powerEvent in $events) {
-        $at = Format-PDLocalTime -Utc $powerEvent.TimeUtc -NowUtc $NowUtc -Seconds
-        if ($powerEvent.Kind -eq 'Sleep') {
-            $State.SleepCount = [int]$State.SleepCount + 1
-            if ($null -eq $State.FirstSleepUtc) { $State.FirstSleepUtc = $powerEvent.TimeUtc }
-            Write-Log "The device went to sleep at $at ($($powerEvent.What), reason: $($powerEvent.Reason)) while keep-awake was active." 'WARNING'
-        } else {
-            Write-Log "The device woke at $at ($($powerEvent.What), reason: $($powerEvent.Reason))."
+    $complete = $false
+    $lostLogged = $false
+    for ($round = 1; ($round -le $MaxRounds) -and (-not $complete); $round++) {
+        try {
+            $read = Get-PDPowerEventsSince -AfterUtc $after -UntilUtc $until
+        } catch {
+            Write-Log "Sleep and wake events could not be read from the System log ($($_.Exception.GetType().Name)); the next check reads them again." 'WARNING'
+            return [pscustomobject]@{ ReadOk = $false; Complete = $false; Changed = $changed }
         }
-    }
-    if ($read.Truncated) {
-        Write-Log "More than $($script:PDPowerEventMax) power events of one kind since the last check; only the first $($script:PDPowerEventMax) were read, so the sleep count may be low." 'WARNING'
-    }
-    $State.LastCheckUtc = $until
-    return [pscustomobject]@{ ReadOk = $true; Changed = (($events.Count -gt 0) -or $read.Truncated) }
-}
-
-# Every restore check: power policy changes and sleep since the last check. state.json is written
-# only when something new was logged (a failed write means the next check reads the same period
-# again). Never throws; returns { SleepReadOk }.
-function Invoke-PDEspDiagnostics {
-    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc)
-    $sleepReadOk = $false
-    $changed = $false
-    try {
-        $policy = Get-PDPowerPolicyResult
-        if ([string]$policy.Fingerprint -cne [string]$State.PolicyFingerprint) {
-            if ($null -eq $State.PolicyFingerprint) {
-                Write-PDPowerPolicyReport -Result $policy
+        foreach ($powerEvent in @($read.Events)) {
+            $changed = $true
+            $at = Format-PDLocalTime -Utc $powerEvent.TimeUtc -NowUtc $NowUtc -Seconds
+            if ($powerEvent.Kind -eq 'Sleep') {
+                $State.SleepCount = [int]$State.SleepCount + 1
+                if ($null -eq $State.FirstSleepUtc) { $State.FirstSleepUtc = $powerEvent.TimeUtc }
+                Write-Log "The device went to sleep at $at ($($powerEvent.What), reason: $($powerEvent.Reason)) while keep-awake was active." 'WARNING'
             } else {
-                Write-Log (Format-PDPowerPolicyChange -Result $policy) 'WARNING'
+                Write-Log "The device woke at $at ($($powerEvent.What), reason: $($powerEvent.Reason))."
             }
-            $State.PolicyFingerprint = [string]$policy.Fingerprint
+        }
+        if ($read.Lost -and (-not $lostLogged)) {
+            Write-Log "More than $($script:PDPowerEventMax) sleep and wake events within one second; some of them are not counted." 'WARNING'
+            $State.SleepCheckGap = $true
+            $lostLogged = $true
             $changed = $true
         }
-    } catch {
-        Write-Log "The power policy check failed ($($_.Exception.GetType().Name))." 'WARNING'
+        $after = $read.ReadUntilUtc
+        $State.LastCheckUtc = $after
+        $complete = [bool]$read.Complete
+        if (-not $complete) { $changed = $true }
+    }
+    if (-not $complete) {
+        Write-Log "More sleep and wake events than one check reads: counted up to $(Format-PDLocalTime -Utc $after -NowUtc $NowUtc -Seconds); the next check reads the rest."
+    }
+    return [pscustomobject]@{ ReadOk = $true; Complete = $complete; Changed = $changed }
+}
+
+# Restore checks that keep the device awake (never on the restore path, which must not wait on the
+# event log): power policy changes and sleep since the last check. state.json is written only when
+# something new was logged or the cursor stopped early (a failed write means the next check reads the
+# same period again). -SleepOnly -NoSave: the final read after keep-awake was removed. Never throws;
+# returns { SleepReadOk; SleepComplete }.
+function Invoke-PDEspDiagnostics {
+    param(
+        [Parameter(Mandatory = $true)][object]$State,
+        [Parameter(Mandatory = $true)][datetime]$NowUtc,
+        [switch]$SleepOnly,
+        [switch]$NoSave,
+        [int]$MaxRounds = $script:PDPowerEventMaxRounds
+    )
+    $sleepReadOk = $false
+    $sleepComplete = $false
+    $changed = $false
+    if (-not $SleepOnly) {
+        try {
+            $policy = Get-PDPowerPolicyResult
+            if ([string]$policy.Fingerprint -cne [string]$State.PolicyFingerprint) {
+                if ($null -eq $State.PolicyFingerprint) {
+                    $null = Write-PDPowerPolicyReport -Result $policy
+                } else {
+                    $change = Format-PDPowerPolicyChange -Result $policy
+                    Write-Log $change.Text $change.Level
+                }
+                $State.PolicyFingerprint = [string]$policy.Fingerprint
+                $changed = $true
+            }
+        } catch {
+            Write-Log "The power policy check failed ($($_.Exception.GetType().Name))." 'WARNING'
+        }
     }
     try {
-        $sleep = Invoke-PDSleepCheck -State $State -NowUtc $NowUtc
+        $sleep = Invoke-PDSleepCheck -State $State -NowUtc $NowUtc -MaxRounds $MaxRounds
         $sleepReadOk = [bool]$sleep.ReadOk
+        $sleepComplete = [bool]$sleep.Complete
         if ($sleep.Changed) { $changed = $true }
     } catch {
         Write-Log "The sleep check failed ($($_.Exception.GetType().Name))." 'WARNING'
     }
-    if ($changed) {
-        try {
-            if (-not (Write-PDEspState -State $State)) {
-                Write-Log "The sleep count and power policy record could not be saved in state.json; the next check reads the same period again." 'WARNING'
-            }
-        } catch { }
+    if ($changed -and (-not $NoSave)) {
+        $saved = $false
+        try { $saved = [bool](Write-PDEspState -State $State -Quiet) } catch { $saved = $false }
+        if (-not $saved) {
+            Write-Log "The sleep count and power policy record could not be saved in state.json; the next check reads the same period again." 'WARNING'
+        }
     }
-    return [pscustomobject]@{ SleepReadOk = $sleepReadOk }
+    return [pscustomobject]@{ SleepReadOk = $sleepReadOk; SleepComplete = $sleepComplete }
 }
 
-# At restore (every reason), before cleanup: one line for the whole keep-awake period.
+# When keep-awake has been removed (every reason): one line for the whole keep-awake period. It says
+# "no sleep was recorded" instead of "the device did not sleep" whenever part of the period could not
+# be checked (read failure, events left unread, clock moved backwards).
 function Write-PDKeepAwakeSummary {
-    param([Parameter(Mandatory = $true)][object]$State, [Parameter(Mandatory = $true)][datetime]$NowUtc, [bool]$SleepReadOk = $true)
+    param(
+        [Parameter(Mandatory = $true)][object]$State,
+        [Parameter(Mandatory = $true)][datetime]$NowUtc,
+        [bool]$SleepReadOk = $true,
+        [bool]$SleepComplete = $true
+    )
+    $gap = ($State.SleepCheckGap -eq $true)
+    $uncertain = ((-not $SleepReadOk) -or (-not $SleepComplete) -or $gap)
     $text = "Keep-awake was active from $(Format-PDLocalTime -Utc $State.AppliedUtc -NowUtc $NowUtc) to $(Format-PDLocalTime -Utc $NowUtc -NowUtc $NowUtc) (local time); "
     $level = 'INFO'
     $count = [int]$State.SleepCount
     if ($count -le 0) {
-        $text += 'the device did not sleep.'
+        if ($uncertain) { $text += 'no sleep was recorded.' } else { $text += 'the device did not sleep.' }
     } else {
-        $level = 'WARNING'
         $text += "the device went to sleep $count time(s)"
         if ($null -ne $State.FirstSleepUtc) { $text += ", first at $(Format-PDLocalTime -Utc $State.FirstSleepUtc -NowUtc $NowUtc -Seconds)" }
         $text += '.'
     }
+    $cursor = $State.LastCheckUtc
+    if ($null -eq $cursor) { $cursor = $State.AppliedUtc }
     if (-not $SleepReadOk) {
-        $cursor = $State.LastCheckUtc
-        if ($null -eq $cursor) { $cursor = $State.AppliedUtc }
         $text += " The System log could not be read in this check, so sleep after $(Format-PDLocalTime -Utc $cursor -NowUtc $NowUtc -Seconds) is not counted."
+    } elseif (-not $SleepComplete) {
+        $text += " Not all sleep and wake events could be read in this check, so sleep after $(Format-PDLocalTime -Utc $cursor -NowUtc $NowUtc -Seconds) is not counted."
     }
+    if ($gap) { $text += ' Part of the period could not be checked (the clock moved backwards, or too many events came at once), so sleep may be missing from this count.' }
+    if (($count -gt 0) -or $uncertain) { $level = 'WARNING' }
     Write-Log $text $level
 }
 
@@ -1597,11 +1714,10 @@ function Invoke-PDEspRestore {
 
     $now = Get-PDUtcNow
 
-    # Read only, for the log: power policy changes and sleep since the last check. Runs before the
-    # decision below and never changes it (it does not throw; its state.json fields are logging only).
-    $diagnostics = $null
-    try { $diagnostics = Invoke-PDEspDiagnostics -State $state -NowUtc $now } catch { }
-
+    # The decision below reads only the plan, the account setup record, the signed-in user and the
+    # clock. The logging-only power policy and System log reads run after it: while keeping the
+    # device awake, before "Keeping the device awake"; when restoring, only once keep-awake has been
+    # removed, so the event log can never delay or block a restore.
     $reason = $null
     if ($Force) { $reason = 'restore requested (-Force)' }
 
@@ -1651,16 +1767,23 @@ function Invoke-PDEspRestore {
         if ($null -ne $state.FirstUserSeenUtc) { $seenText = ConvertTo-PDIsoUtc -Date $state.FirstUserSeenUtc }
         $setupText = 'account setup has not finished'
         if ($state.Forced) { $setupText = 'forced mode' }
+        # Read only, for the log (never throws; its state.json fields are logging only).
+        try { $null = Invoke-PDEspDiagnostics -State $state -NowUtc $now } catch { }
         Write-Log "Keeping the device awake: $setupText; $userText; first user seen: $seenText; applied: $(ConvertTo-PDIsoUtc -Date $state.AppliedUtc). Nothing changed."
         return 0
     }
 
     Write-Log "Restoring: $reason."
-    # The events were read in this run (above), so the summary covers the whole period.
-    $sleepReadOk = $false
-    if ($null -ne $diagnostics) { $sleepReadOk = [bool]$diagnostics.SleepReadOk }
-    try { Write-PDKeepAwakeSummary -State $state -NowUtc $now -SleepReadOk $sleepReadOk } catch { }
-    return (Restore-PDEspPowerPlan -State $state)
+    $code = Restore-PDEspPowerPlan -State $state
+    if ($code -ne 0) { return $code }
+    # Keep-awake is removed (plan back, task and work folder gone). Only now the final read of the
+    # System log (to the end of the period, not saved: state.json is gone) and the summary line; the
+    # state is still in memory. Never throws.
+    try {
+        $final = Invoke-PDEspDiagnostics -State $state -NowUtc $now -SleepOnly -NoSave -MaxRounds $script:PDPowerEventMaxRoundsFinal
+        $null = Write-PDKeepAwakeSummary -State $state -NowUtc $now -SleepReadOk ([bool]$final.SleepReadOk) -SleepComplete ([bool]$final.SleepComplete)
+    } catch { }
+    return $code
 }
 
 # Entry point of Restore-EspKeepAwake.ps1.
@@ -1700,7 +1823,8 @@ function Get-PDRestoreFunctionNames {
         'ConvertTo-PDPolicyNumber', 'Get-PDPowerPolicyFindings', 'Get-PDPowerPolicyFingerprint',
         'Get-PDPowerPolicyResult', 'Get-PDPowerPolicySourceText', 'Format-PDPowerPolicyFinding',
         'Write-PDPowerPolicyReport', 'Format-PDPowerPolicyChange', 'ConvertTo-PDPowerEvent',
-        'Get-PDPowerEventsSince', 'Invoke-PDSleepCheck', 'Invoke-PDEspDiagnostics', 'Write-PDKeepAwakeSummary'
+        'Get-PDWholeSecondBefore', 'Get-PDPowerEventsSince', 'Invoke-PDSleepCheck', 'Invoke-PDEspDiagnostics',
+        'Write-PDKeepAwakeSummary'
     )
 }
 
@@ -1864,8 +1988,8 @@ function Invoke-PDEspApply {
     try {
         $policy = Get-PDPowerPolicyResult
         $policyFingerprint = [string]$policy.Fingerprint
-        Write-PDPowerPolicyReport -Result $policy
-        Write-PDInactivityLockLine -Result $policy
+        $null = Write-PDPowerPolicyReport -Result $policy
+        $null = Write-PDInactivityLockLine -Result $policy
     } catch {
         Write-Log "The power policy check failed ($($_.Exception.GetType().Name))." 'WARNING'
     }
@@ -1926,6 +2050,7 @@ function Invoke-PDEspApply {
         SleepCount         = 0
         FirstSleepUtc      = $null
         PolicyFingerprint  = $policyFingerprint
+        SleepCheckGap      = $false
     }
 
     try {
