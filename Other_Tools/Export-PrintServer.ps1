@@ -135,7 +135,7 @@ if ($ExistingPrinterData) {
 
 Write-Host ""
 Write-Host "NEXT STEPS:" -ForegroundColor Yellow
-Write-Host "  1. Upload the 'Drivers' folder (inside the 'printers' folder above) into the 'printers' blob container."
-Write-Host "  2. Merge printers[] and drivers[] from $ServerName.PrinterData.json into the live PrinterData.json."
-Write-Host "     Every PrinterName and every PresetDriver must appear only once after the merge."
-Write-Host "  3. Test one printer per driver on a test device before wider deployment."
+Write-Host "  1. Upload the 'Drivers' folder (inside the 'printers' folder above) into the 'printers' blob container. Check the JSON to confirm expected path for each driver."
+Write-Host "  2. Merge printers[] and drivers[] from $ServerName.PrinterData.json into the live PrinterData.json in your Azure Blob."
+Write-Host "     NOTE: Every PrinterName and every PresetDriver must appear only once after the merge."
+Write-Host "  3. Do testing. We recommend at least 1 printer per driver on a before wider deployment."
