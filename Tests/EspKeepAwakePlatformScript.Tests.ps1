@@ -189,6 +189,10 @@ function New-PDFakeDevice {
         BeforeQuery   = $null
         AfterQuery    = $null
         TempInsecure  = $false
+        EspRecords    = New-Object System.Collections.Generic.List[object]
+        EspThrows     = $false
+        EspHang       = $false
+        EspReads      = New-Object System.Collections.Generic.List[string]
     }
     $script:LogLines = @()
     Reset-PDTestConstants
@@ -304,6 +308,32 @@ function Get-PDSystemLogRecordRange {
     if ($null -ne $script:Fake.LogOldest) { $oldest = [long]$script:Fake.LogOldest }
     return [pscustomobject]@{ Oldest = $oldest; Newest = $newest }
 }
+# Setup screen seam: fake records shaped like the shipped reader's output (RecordId, TimeCreated,
+# Name, Value). EspHang runs the shipped Invoke-PDWithTimeout on a reader that never answers, with
+# the (test-shortened) time limit. Reads are recorded by their start time.
+function Get-PDEspProgressRecords {
+    param([Parameter(Mandatory = $true)][datetime]$SinceUtc, [AllowNull()][string]$Path = $null)
+    $script:Fake.EspReads.Add((ConvertTo-PDIsoUtc -Date $SinceUtc))
+    if ($script:Fake.EspThrows) { throw (New-Object System.InvalidOperationException 'fake setup screen read failure') }
+    if ($script:Fake.EspHang) { return @(Invoke-PDWithTimeout -ScriptBlock { Start-Sleep -Seconds 60 } -TimeoutSeconds $script:PDEspResultTimeoutSeconds) }
+    return @($script:Fake.EspRecords.ToArray())
+}
+$script:FakeEspId = 500
+function New-PDFakeEsp {
+    param([Parameter(Mandatory = $true)][ValidateSet('Started', 'Success', 'Failed', 'Exiting')][string]$Step, [string]$Category = 'AccountSetupCategory')
+    $script:FakeEspId += 2
+    $name = 'CommercialOOBE_ESPProgress_Page_Exiting'
+    $message = 'BootstrapStatus: Exiting page normally.'
+    switch ($Step) {
+        'Started' { $name = 'CommercialOOBE_ESPProgress_Category_Started'; $message = "BootstrapStatus: Starting category $Category..." }
+        'Success' { $name = 'CommercialOOBE_ESPProgress_Category_Success'; $message = "BootstrapStatus: Category $Category succeeded." }
+        'Failed'  { $name = 'CommercialOOBE_ESPProgress_Category_Failed'; $message = "BootstrapStatus: Category $Category failed." }
+    }
+    return [pscustomobject]@{ RecordId = [long]$script:FakeEspId; TimeCreated = (Get-Date); Name = $name; Value = ('{"message":"' + $message + '","errorCode":0}') }
+}
+function Add-PDFakeEsp { param([string[]]$Steps) foreach ($s in $Steps) { $parts = $s -split ':'; $category = 'AccountSetupCategory'; if ($parts.Count -gt 1) { $category = $parts[1] }; $script:Fake.EspRecords.Add((New-PDFakeEsp -Step $parts[0] -Category $category)) } }
+# The device phase as the setup screen logs it (it ends with a Page_Exiting too).
+$script:EspDevicePhase = @('Started:DevicePreparationCategory', 'Success:DevicePreparationCategory', 'Started:DeviceSetupCategory', 'Success:DeviceSetupCategory', 'Exiting')
 # Other providers write to the System log too: their records take record numbers.
 function Add-PDFakeOtherRecords { param([int]$Count = 1) $script:FakeRecordId += $Count }
 
@@ -2579,6 +2609,215 @@ Add-TestCase 'P17' 'cleared log refilled past the cursor, cleared log whose new 
     Assert-Equal $false (Read-PDTestState).SleepCheckGap 'no gap'
 }
 
+function Set-PDFakeSetupDone { $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1)) }
+$script:FailedWarning = '[WARNING] Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds, 8 hour(s) after the first sign-in, or after 30 day(s).'
+
+Add-TestCase 'U1' 'setup screen: account setup failed -> stays awake, WARNING once per failure; Try again -> stays awake; then success -> restore' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp ($script:EspDevicePhase + @('Started', 'Failed'))
+    $tick = { param($m) $script:LogLines = @(); $script:Fake.Now = $t0.AddMinutes($m); Assert-Equal 0 (Invoke-PDEspRestore) "check at +$m" }
+
+    & $tick 10
+    Assert-Equal $script:Temp $script:Fake.Active 'failed: still awake although IsSyncDone = 1'
+    Assert-True ($null -ne $script:Fake.Task) 'task kept'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count ('one warning; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 (Get-PDLogMatches '*Keeping the device awake: account setup failed on the setup screen (Try again or Reset);*').Count 'decision line'
+    Assert-Equal 1 @($script:Fake.EspReads | Where-Object { $_ -ceq (ConvertTo-PDIsoUtc -Date $t0.AddMinutes(-30)) }).Count 'read from AppliedUtc minus 30 minutes'
+    $failedId = [long](Read-PDTestState).AccountSetupFailedRecordId
+    Assert-Equal ([long]$script:FakeEspId) $failedId 'the reported failure is recorded'
+
+    & $tick 20
+    Assert-Equal $script:Temp $script:Fake.Active 'still awake'
+    Assert-Equal 0 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'not warned again for the same failure'
+
+    # The screen reloads (device phase again), then Try again: running again.
+    Add-PDFakeEsp @('Started:DevicePreparationCategory', 'Success:DevicePreparationCategory', 'Started:DeviceSetupCategory', 'Success:DeviceSetupCategory', 'Started')
+    & $tick 30
+    Assert-Equal $script:Temp $script:Fake.Active 'Try again running: still awake'
+    Assert-Equal 1 (Get-PDLogMatches '*Keeping the device awake: account setup is running again on the setup screen (Try again);*').Count 'running again'
+
+    # It fails again: a new failure, one new warning.
+    Add-PDFakeEsp @('Failed')
+    & $tick 40
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'a new failure is reported once'
+    & $tick 50
+    Assert-Equal 0 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'once'
+
+    # Try again succeeds: restored.
+    Add-PDFakeEsp @('Started', 'Success', 'Exiting')
+    & $tick 60
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Restoring: account setup finished.').Count ('restored; log: ' + ($script:LogLines -join ' | '))
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'success after Try again'
+}
+
+Add-TestCase 'U2' 'setup screen: success restores; a Page_Exiting after a failure (Continue anyway) restores; the device phase Page_Exiting does not count' {
+    foreach ($case in @(
+        @{ Why = 'success'; Steps = ($script:EspDevicePhase + @('Started', 'Success', 'Exiting')); Restored = $true; Reason = 'Restoring: account setup finished.' },
+        @{ Why = 'success without Page_Exiting'; Steps = @('Started', 'Success'); Restored = $true; Reason = 'Restoring: account setup finished.' },
+        @{ Why = 'exited after failure'; Steps = ($script:EspDevicePhase + @('Started', 'Failed', 'Exiting')); Restored = $true; Reason = 'Restoring: account setup finished (the setup screen was left after a failure).' },
+        @{ Why = 'device-phase Page_Exiting before the failure'; Steps = ($script:EspDevicePhase + @('Started', 'Failed')); Restored = $false },
+        @{ Why = 'device phase only (setup screen still in account setup)'; Steps = ($script:EspDevicePhase + @('Started')); Restored = $false },
+        @{ Why = 'a device-phase failure is not an account setup failure'; Steps = @('Started:DeviceSetupCategory', 'Failed:DeviceSetupCategory'); Restored = $true; Reason = 'Restoring: account setup finished.' }
+    )) {
+        New-PDFakeDevice
+        Assert-Equal 0 (Invoke-PDTestApply) "$($case.Why) : applied"
+        Set-PDFakeSetupDone
+        Add-PDFakeEsp $case.Steps
+        $script:LogLines = @()
+        $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+        Assert-Equal 0 (Invoke-PDEspRestore) "$($case.Why) : exit code"
+        if ($case.Restored) {
+            Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why $case.Why
+            Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] $($case.Reason)" }).Count ("$($case.Why) : reason; log: " + ($script:LogLines -join ' | '))
+        } else {
+            Assert-Equal $script:Temp $script:Fake.Active "$($case.Why) : still awake"
+        }
+    }
+}
+
+Add-TestCase 'U3' 'setup screen unreadable: no events, a read error, or a read that hangs past the time limit -> restore as before (logged), within the bound' {
+    foreach ($how in @('none', 'throws', 'hangs')) {
+        New-PDFakeDevice
+        Assert-Equal 0 (Invoke-PDTestApply) "$how : applied"
+        Set-PDFakeSetupDone
+        if ($how -eq 'throws') { $script:Fake.EspThrows = $true }
+        if ($how -eq 'hangs') { $script:Fake.EspHang = $true; $script:PDEspResultTimeoutSeconds = 2 }
+        $script:LogLines = @()
+        $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : exit code"
+        $watch.Stop()
+        Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why "$how : restored"
+        Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Restoring: account setup finished.').Count "$how : reason"
+        switch ($how) {
+            'none'   { Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[INFO] The setup screen result was not found in the Shell-Core log; restoring because the account setup record says finished.' }).Count 'none: logged' }
+            'throws' { Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] The setup screen result could not be read (InvalidOperationException); restoring because the account setup record says finished.' }).Count ('throws: logged; log: ' + ($script:LogLines -join ' | ')) }
+            'hangs'  {
+                Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[WARNING] The setup screen result could not be read (no result within 2 second(s)); restoring because the account setup record says finished.' }).Count ('hangs: logged; log: ' + ($script:LogLines -join ' | '))
+                Assert-True ($watch.Elapsed.TotalSeconds -lt 15) "hangs: the restore check finished within the bound ($([int]$watch.Elapsed.TotalSeconds) s)"
+                Assert-True ($watch.Elapsed.TotalSeconds -ge 1.5) "hangs: it did wait for the limit ($($watch.Elapsed.TotalSeconds) s)"
+            }
+        }
+    }
+}
+
+Add-TestCase 'U4' 'during a failed setup screen the hours, days and plan rules still end keep-awake (without reading the setup screen); forced mode never reads it' {
+    # Hours after the first sign-in.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started', 'Failed')
+    $script:Fake.UserName = 'AzureAD\JaneDoe'
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failed, user seen'
+    Assert-Equal $script:Temp $script:Fake.Active 'still awake'
+    $reads = $script:Fake.EspReads.Count
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(10).AddHours(8).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'hours limit'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'hours limit during a failure'
+    Assert-Equal 1 (Get-PDLogMatches '*Restoring: time limit after sign-in reached*').Count 'hours reason'
+    Assert-Equal $reads $script:Fake.EspReads.Count 'the setup screen was not read'
+
+    # Days.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started', 'Failed')
+    $script:Fake.Now = $script:Fake.Now.AddDays(30).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'days limit'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'days limit during a failure'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'not read (days)'
+
+    # Plan changed.
+    New-PDFakeDevice -Extra @($script:Custom)
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started', 'Failed')
+    $script:Fake.Active = $script:Custom
+    Assert-Equal 0 (Invoke-PDEspRestore) 'plan changed'
+    Assert-PDDeviceRestored -ExpectedActive $script:Custom -Why 'plan changed during a failure'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'not read (plan)'
+
+    # Not finished (IsSyncDone not set): never read.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'in progress'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'not read while the record says not finished'
+
+    # Forced mode: IsSyncDone ignored, the setup screen never read.
+    New-PDFakeDevice
+    Set-PDFakeSetupDone
+    Assert-Equal 0 (Invoke-PDTestApply -Force) 'forced apply'
+    $script:Fake.EspThrows = $true
+    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'forced check'
+    Assert-Equal $script:Temp $script:Fake.Active 'forced: still awake'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'forced: not read'
+}
+
+Add-TestCase 'U5' 'summary: the period ends when the restore starts; sleep before it counts, sleep after it is only noted' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5)
+    Add-PDFakeEvent -Id 507 -AtUtc $t0.AddMinutes(6) -Reason 'Input Keyboard'
+    # Logged after the restore moment (t0 + 10 min) but before the final read, like the 2-second
+    # standby on the error screen.
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(10).AddSeconds(2)
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started', 'Success')
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'restore'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'restored'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] The device went to sleep at $(Get-PDLocalText $t0.AddMinutes(10).AddSeconds(2) -Seconds) (Modern Standby, reason: Idle Timeout), after keep-awake ended." }).Count ('noted; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*while keep-awake was active.').Count 'the sleep before the restore counts'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] Keep-awake was active from $(Get-PDLocalText $t0) to $(Get-PDLocalText $t0.AddMinutes(10)) (local time); the device went to sleep 1 time(s), first at $(Get-PDLocalText $t0.AddMinutes(5) -Seconds)." }).Count 'summary: one sleep, ends at the restore moment'
+}
+
+Add-TestCase 'U6' 'setup screen classification (pure): order, categories, Try again, Continue anyway' {
+    Reset-PDTestConstants
+    $script:Fake = @{ EspRecords = New-Object System.Collections.Generic.List[object] }
+    $classify = { param([string[]]$Steps) $script:Fake.EspRecords.Clear(); Add-PDFakeEsp $Steps; (Get-PDEspSetupClassification -Records $script:Fake.EspRecords.ToArray()).Result }
+    Assert-Equal 'None' (& $classify @()) 'nothing'
+    Assert-Equal 'None' (& $classify $script:EspDevicePhase) 'device phase only'
+    Assert-Equal 'InProgress' (& $classify ($script:EspDevicePhase + @('Started'))) 'account setup started'
+    Assert-Equal 'Succeeded' (& $classify ($script:EspDevicePhase + @('Started', 'Success', 'Exiting'))) 'success'
+    Assert-Equal 'Failed' (& $classify ($script:EspDevicePhase + @('Started', 'Failed'))) 'failed'
+    Assert-Equal 'Failed' (& $classify ($script:EspDevicePhase + @('Started', 'Failed', 'Started:DevicePreparationCategory', 'Success:DevicePreparationCategory', 'Started', 'Failed'))) 'failed, reloaded, failed'
+    Assert-Equal 'InProgress' (& $classify @('Started', 'Failed', 'Started')) 'Try again'
+    Assert-Equal 'Succeeded' (& $classify @('Started', 'Failed', 'Started', 'Success')) 'Try again succeeded'
+    Assert-Equal 'ExitedAfterFailure' (& $classify @('Started', 'Failed', 'Exiting')) 'Continue anyway'
+    $script:Fake.EspRecords.Clear()
+    Add-PDFakeEsp @('Started', 'Failed', 'Started', 'Success')
+    $shuffled = @($script:Fake.EspRecords[3], $script:Fake.EspRecords[0], $script:Fake.EspRecords[2], $script:Fake.EspRecords[1])
+    $result = Get-PDEspSetupClassification -Records $shuffled
+    Assert-Equal 'Succeeded' $result.Result 'newest-first input is read in record number order'
+    $result = Get-PDEspSetupClassification -Records @($script:Fake.EspRecords[0], $script:Fake.EspRecords[1])
+    Assert-Equal 'Failed' $result.Result 'failed'
+    Assert-Equal ([long]$script:Fake.EspRecords[1].RecordId) $result.FailedRecordId 'failed record number'
+    Assert-Equal 'None' (Get-PDEspSetupClassification -Records $null).Result 'null'
+    Assert-Equal 'None' (Get-PDEspSetupClassification -Records @([pscustomobject]@{ RecordId = 'x'; Name = 'CommercialOOBE_ESPProgress_Category_Failed'; Value = 'Category AccountSetupCategory failed.' })).Result 'no record number: ignored'
+}
+
+Add-TestCase 'U7' 'time limit (shipped Invoke-PDWithTimeout): output returned, errors thrown, a hang stopped at the limit' {
+    Assert-Equal 'a,b' ((@(Invoke-PDWithTimeout -ScriptBlock { param($x, $y) $x; $y } -ArgumentList @('a', 'b') -TimeoutSeconds 20)) -join ',') 'output and arguments'
+    $threw = $null
+    try { $null = Invoke-PDWithTimeout -ScriptBlock { throw (New-Object System.IO.IOException 'inner') } -TimeoutSeconds 20 } catch { $threw = $_.Exception }
+    Assert-True ($null -ne $threw) 'an error inside is thrown'
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false
+    try { $null = Invoke-PDWithTimeout -ScriptBlock { Start-Sleep -Seconds 60; 'late' } -TimeoutSeconds 1 } catch { $timedOut = ($_.Exception -is [System.TimeoutException]) -or ($_.Exception.InnerException -is [System.TimeoutException]) }
+    $watch.Stop()
+    Assert-True $timedOut 'TimeoutException'
+    Assert-True ($watch.Elapsed.TotalSeconds -lt 10) "returned at the limit, not after the hang ($($watch.Elapsed.TotalSeconds) s)"
+}
 Add-TestCase 'P11' 'this device, read only: the shipped readers run on this engine; record-number counting (one query for both providers) with limits 2, 3 and 100 matches a direct uncapped query' {
     Reset-PDTestConstants
     $names = @('Get-PDPowerEventRecords', 'Get-PDPowerPolicySnapshot', 'Get-PDSystemLogRecordRange')

@@ -47,7 +47,15 @@
 
     The restore script (every 10 minutes and at startup) puts the original plan back and removes
     itself, the temporary plan, the task and the work folder when any of these is true:
-      - account setup finished (a FirstSync\<user SID> subkey has IsSyncDone = 1);
+      - account setup finished (a FirstSync\<user SID> subkey has IsSyncDone = 1), and the setup
+        screen did not report a failure. Windows writes IsSyncDone = 1 also when account setup
+        FAILED and the setup screen offers Try again / Reset, so the restore check then reads the
+        setup screen's own result (Microsoft-Windows-Shell-Core/Operational, event 62407, the latest
+        AccountSetupCategory outcome since keep-awake was applied). Failed: keep-awake stays on (one
+        WARNING per failure), so Try again runs with the device awake; it ends when account setup
+        succeeds (or the screen is left after the failure), or by the limits below. Running again
+        (Try again): stays on. That read runs in a separate PowerShell instance with a 30-second
+        limit; no result, a read error or the time limit restores as before (logged);
       - the configured number of hours (stamped; default 8) passed since a real user was first
         seen signed in (OOBE's temporary defaultuser0 account does not count);
       - the configured number of days (stamped; default 30) passed since keep-awake was applied
@@ -117,10 +125,11 @@
         delay a restore), one summary line: "Keep-awake was active from <time> to <time> (local
         time); the device did not sleep." or "...; the device went to sleep <n> time(s), first at
         <time>.", or "no sleep was recorded" plus the reason when part of the period could not be
-        checked.
+        checked. The period ends when the restore starts: sleep after that moment is not counted
+        (INFO "...after keep-awake ended.").
       state.json keeps LastRecordId, LastOldestRecordId, LastCheckUtc, SleepCount, FirstSleepUtc,
-      PolicyFingerprint and SleepCheckGap for these checks only; a missing or invalid value there
-      is ignored.
+      PolicyFingerprint and SleepCheckGap for these checks only, and AccountSetupFailedRecordId
+      (the setup screen failure already reported); a missing or invalid value there is ignored.
 
     Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
     1 = not elevated, or anything failed (whatever this run changed was undone).
@@ -216,6 +225,12 @@ function Initialize-PDEspConstants {
     $script:PDPowerEventMax            = 100
     $script:PDPowerEventMaxRounds      = 5
     $script:PDPowerEventMaxRoundsFinal = 20
+
+    # Setup screen result (read only when the account setup record says finished): wait at most this
+    # many seconds, read events from this many minutes before AppliedUtc, at most this many events.
+    $script:PDEspResultTimeoutSeconds   = 30
+    $script:PDEspProgressMarginMinutes  = 30
+    $script:PDEspProgressMax            = 50
 }
 
 # ---------------------------------------------------------------------------
@@ -1107,6 +1122,7 @@ function ConvertTo-PDEspState {
         $gap = $false
         $recordId = $null
         $oldestId = $null
+        $failedId = $null
         try {
             $value = ConvertTo-PDUtcDate $Object.LastCheckUtc
             if ($null -ne $value) { $lastCheck = $value }
@@ -1120,6 +1136,7 @@ function ConvertTo-PDEspState {
             # JSON numbers: Int32/Int64, or Decimal/Double for large ones in Windows PowerShell 5.1.
             $recordId = ConvertTo-PDRecordNumberOrNull $Object.LastRecordId
             $oldestId = ConvertTo-PDRecordNumberOrNull $Object.LastOldestRecordId
+            $failedId = ConvertTo-PDRecordNumberOrNull $Object.AccountSetupFailedRecordId
         } catch { }
 
         return [pscustomobject]@{
@@ -1139,6 +1156,7 @@ function ConvertTo-PDEspState {
             SleepCheckGap      = $gap
             LastRecordId       = $recordId
             LastOldestRecordId = $oldestId
+            AccountSetupFailedRecordId = $failedId
         }
     } catch {
         return $null
@@ -1202,6 +1220,8 @@ function Write-PDEspState {
         if ($null -ne $State.LastRecordId) { $recordId = [int64]$State.LastRecordId }
         $oldestId = $null
         if ($null -ne $State.LastOldestRecordId) { $oldestId = [int64]$State.LastOldestRecordId }
+        $failedId = $null
+        if ($null -ne $State.AccountSetupFailedRecordId) { $failedId = [int64]$State.AccountSetupFailedRecordId }
         $ordered = [ordered]@{
             OriginalSchemeGuid = [string]$State.OriginalSchemeGuid
             TempSchemeGuid     = [string]$State.TempSchemeGuid
@@ -1220,6 +1240,8 @@ function Write-PDEspState {
             SleepCheckGap      = ($State.SleepCheckGap -eq $true)
             LastRecordId       = $recordId
             LastOldestRecordId = $oldestId
+            # The setup screen failure already reported (see Invoke-PDEspRestore).
+            AccountSetupFailedRecordId = $failedId
         }
         $json = $ordered | ConvertTo-Json
         $path = Get-PDStatePath
@@ -1580,7 +1602,8 @@ function Invoke-PDSleepCheck {
     param(
         [Parameter(Mandatory = $true)][object]$State,
         [Parameter(Mandatory = $true)][datetime]$NowUtc,
-        [int]$MaxRounds = $script:PDPowerEventMaxRounds
+        [int]$MaxRounds = $script:PDPowerEventMaxRounds,
+        [AllowNull()][object]$CutoffUtc = $null
     )
     if ($MaxRounds -lt 1) { $MaxRounds = 1 }
     $changed = $false
@@ -1653,6 +1676,11 @@ function Invoke-PDSleepCheck {
         foreach ($powerEvent in @($read.Events)) {
             $changed = $true
             $at = Format-PDLocalTime -Utc $powerEvent.TimeUtc -NowUtc $NowUtc -Seconds
+            # The final read after keep-awake ended: events after that moment are not keep-awake's.
+            if (($null -ne $CutoffUtc) -and ($powerEvent.TimeUtc -gt [datetime]$CutoffUtc)) {
+                if ($powerEvent.Kind -eq 'Sleep') { Write-Log "The device went to sleep at $at ($($powerEvent.What), reason: $($powerEvent.Reason)), after keep-awake ended." }
+                continue
+            }
             if ($powerEvent.Kind -eq 'Sleep') {
                 $State.SleepCount = [int]$State.SleepCount + 1
                 if ($null -eq $State.FirstSleepUtc) { $State.FirstSleepUtc = $powerEvent.TimeUtc }
@@ -1688,7 +1716,8 @@ function Invoke-PDEspDiagnostics {
         [Parameter(Mandatory = $true)][datetime]$NowUtc,
         [switch]$SleepOnly,
         [switch]$NoSave,
-        [int]$MaxRounds = $script:PDPowerEventMaxRounds
+        [int]$MaxRounds = $script:PDPowerEventMaxRounds,
+        [AllowNull()][object]$CutoffUtc = $null
     )
     $sleepReadOk = $false
     $sleepComplete = $false
@@ -1711,7 +1740,7 @@ function Invoke-PDEspDiagnostics {
         }
     }
     try {
-        $sleep = Invoke-PDSleepCheck -State $State -NowUtc $NowUtc -MaxRounds $MaxRounds
+        $sleep = Invoke-PDSleepCheck -State $State -NowUtc $NowUtc -MaxRounds $MaxRounds -CutoffUtc $CutoffUtc
         $sleepReadOk = [bool]$sleep.ReadOk
         $sleepComplete = [bool]$sleep.Complete
         if ($sleep.Changed) { $changed = $true }
@@ -1736,11 +1765,14 @@ function Write-PDKeepAwakeSummary {
         [Parameter(Mandatory = $true)][object]$State,
         [Parameter(Mandatory = $true)][datetime]$NowUtc,
         [bool]$SleepReadOk = $true,
-        [bool]$SleepComplete = $true
+        [bool]$SleepComplete = $true,
+        [AllowNull()][object]$EndUtc = $null
     )
+    $end = $NowUtc
+    if ($null -ne $EndUtc) { $end = [datetime]$EndUtc }
     $gap = ($State.SleepCheckGap -eq $true)
     $uncertain = ((-not $SleepReadOk) -or (-not $SleepComplete) -or $gap)
-    $text = "Keep-awake was active from $(Format-PDLocalTime -Utc $State.AppliedUtc -NowUtc $NowUtc) to $(Format-PDLocalTime -Utc $NowUtc -NowUtc $NowUtc) (local time); "
+    $text = "Keep-awake was active from $(Format-PDLocalTime -Utc $State.AppliedUtc -NowUtc $NowUtc) to $(Format-PDLocalTime -Utc $end -NowUtc $NowUtc) (local time); "
     $level = 'INFO'
     $count = [int]$State.SleepCount
     if ($count -le 0) {
@@ -1760,6 +1792,114 @@ function Write-PDKeepAwakeSummary {
     if ($gap) { $text += ' Part of the period could not be checked (the System log was cleared or overwritten before it was read, or the clock was behind the time of the last check), so sleep may be missing from this count.' }
     if (($count -gt 0) -or $uncertain) { $level = 'WARNING' }
     Write-Log $text $level
+}
+
+# ---------------------------------------------------------------------------
+# Setup screen result (Enrollment Status Page), read with a time limit
+# ---------------------------------------------------------------------------
+# Windows sets the user's FirstSync IsSyncDone = 1 when account setup ends, also when it FAILED and
+# the setup screen shows Try again / Reset. Restoring then would let Try again run without
+# keep-awake. The setup screen logs its progress in Microsoft-Windows-Shell-Core/Operational, event
+# 62407, with two EventData values: the step name (for example
+# CommercialOOBE_ESPProgress_Category_Failed) and a JSON text naming the category ("Category
+# AccountSetupCategory failed."). Only AccountSetupCategory outcomes count, and a Page_Exiting only
+# after an AccountSetupCategory failure (the device phase also ends with a Page_Exiting).
+
+# Runs ScriptBlock in a separate PowerShell instance and waits at most TimeoutSeconds. Returns its
+# output; throws its error, or a TimeoutException. On a timeout the instance is asked to stop and is
+# NOT waited for (a stuck read must never hold up the caller); it ends with the process.
+function Invoke-PDWithTimeout {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
+        [object[]]$ArgumentList = @(),
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds
+    )
+    $instance = [PowerShell]::Create()
+    $finished = $false
+    try {
+        [void]$instance.AddScript($ScriptBlock.ToString())
+        foreach ($argument in $ArgumentList) { [void]$instance.AddArgument($argument) }
+        $handle = $instance.BeginInvoke()
+        if (-not $handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))) {
+            try { [void]$instance.BeginStop($null, $null) } catch { }
+            throw (New-Object System.TimeoutException "no result within $TimeoutSeconds second(s)")
+        }
+        $finished = $true
+        $output = $instance.EndInvoke($handle)
+        if ($instance.Streams.Error.Count -gt 0) { throw $instance.Streams.Error[0].Exception }
+        return @($output)
+    } finally {
+        if ($finished) { $instance.Dispose() }
+    }
+}
+
+# The setup screen's progress events since SinceUtc (READ ONLY), newest first, at most
+# $script:PDEspProgressMax: { RecordId; TimeCreated; Name; Value }. -Path reads a saved .evtx file
+# instead of the live log (for checks against logs collected from devices). None found: empty.
+# Bounded by $script:PDEspResultTimeoutSeconds (Invoke-PDWithTimeout); throws on failure or timeout.
+function Get-PDEspProgressRecords {
+    param([Parameter(Mandatory = $true)][datetime]$SinceUtc, [AllowNull()][string]$Path = $null)
+    $from = ([DateTime]::SpecifyKind($SinceUtc, [DateTimeKind]::Utc)).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+    $steps = @('Category_Started', 'Category_Success', 'Category_Failed', 'Page_Exiting') | ForEach-Object { "Data='CommercialOOBE_ESPProgress_$_'" }
+    $xpath = "*[System[Provider[@Name='Microsoft-Windows-Shell-Core'] and EventID=62407 and TimeCreated[@SystemTime>='$from']] and EventData[$($steps -join ' or ')]]"
+    $reader = {
+        param($XPath, $Path, $Max)
+        $ErrorActionPreference = 'Stop'
+        $records = @()
+        try {
+            if ($Path) {
+                $records = @(Get-WinEvent -Path $Path -FilterXPath $XPath -MaxEvents $Max -ErrorAction Stop)
+            } else {
+                $records = @(Get-WinEvent -LogName 'Microsoft-Windows-Shell-Core/Operational' -FilterXPath $XPath -MaxEvents $Max -ErrorAction Stop)
+            }
+        } catch {
+            if (-not ([string]$_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')) { throw }
+        }
+        foreach ($record in $records) {
+            $properties = @($record.Properties)
+            if ($properties.Count -lt 2) { continue }
+            [pscustomobject]@{ RecordId = $record.RecordId; TimeCreated = $record.TimeCreated; Name = [string]$properties[0].Value; Value = [string]$properties[1].Value }
+        }
+    }
+    return @(Invoke-PDWithTimeout -ScriptBlock $reader -ArgumentList @($xpath, $Path, $script:PDEspProgressMax) -TimeoutSeconds $script:PDEspResultTimeoutSeconds)
+}
+
+# Pure: the latest account setup outcome in the records (any order; read in record number order).
+# { Result = Succeeded | Failed | InProgress | ExitedAfterFailure | None; FailedRecordId }.
+function Get-PDEspSetupClassification {
+    param([AllowNull()][object[]]$Records)
+    $result = 'None'
+    $failedId = $null
+    $ordered = @(@($Records) | Where-Object { ($null -ne $_) -and ($null -ne (ConvertTo-PDInt64OrNull $_.RecordId)) } | Sort-Object -Property { ConvertTo-PDInt64OrNull $_.RecordId })
+    foreach ($record in $ordered) {
+        $isAccount = ([string]$record.Value -match '(?i)\bcategory AccountSetupCategory\b')
+        switch -CaseSensitive ([string]$record.Name) {
+            'CommercialOOBE_ESPProgress_Category_Started' { if ($isAccount) { $result = 'InProgress' } }
+            'CommercialOOBE_ESPProgress_Category_Success' { if ($isAccount) { $result = 'Succeeded' } }
+            'CommercialOOBE_ESPProgress_Category_Failed'  { if ($isAccount) { $result = 'Failed'; $failedId = ConvertTo-PDInt64OrNull $record.RecordId } }
+            'CommercialOOBE_ESPProgress_Page_Exiting'     { if ($result -eq 'Failed') { $result = 'ExitedAfterFailure' } }
+        }
+    }
+    return [pscustomobject]@{ Result = $result; FailedRecordId = $failedId }
+}
+
+# The setup screen result for this keep-awake period: events since AppliedUtc minus
+# $script:PDEspProgressMarginMinutes. Never throws: { Result (as above, or Unreadable); FailedRecordId;
+# Error }. Unreadable covers a read error and the time limit.
+function Get-PDEspSetupResult {
+    param([Parameter(Mandatory = $true)][object]$State, [AllowNull()][string]$Path = $null)
+    try {
+        $records = @(Get-PDEspProgressRecords -SinceUtc ([datetime]$State.AppliedUtc).AddMinutes(-$script:PDEspProgressMarginMinutes) -Path $Path)
+        $classification = Get-PDEspSetupClassification -Records $records
+        return [pscustomobject]@{ Result = $classification.Result; FailedRecordId = $classification.FailedRecordId; Error = '' }
+    } catch {
+        $exception = $_.Exception
+        while ($null -ne $exception.InnerException) { $exception = $exception.InnerException }
+        if (($exception -is [System.Management.Automation.ActionPreferenceStopException]) -and ($null -ne $exception.ErrorRecord)) { $exception = $exception.ErrorRecord.Exception }
+        $errorText = $exception.GetType().Name
+        if ($exception -is [System.TimeoutException]) { $errorText = "no result within $($script:PDEspResultTimeoutSeconds) second(s)" }
+        return [pscustomobject]@{ Result = 'Unreadable'; FailedRecordId = $null; Error = $errorText }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1892,10 +2032,13 @@ function Invoke-PDEspRestore {
 
     $now = Get-PDUtcNow
 
-    # The decision below reads only the plan, the account setup record, the signed-in user and the
-    # clock. The logging-only power policy and System log reads run after it: while keeping the
-    # device awake, before "Keeping the device awake"; when restoring, only once keep-awake has been
-    # removed, so the event log can never delay or block a restore.
+    # The decision below reads the plan, the account setup record, the signed-in user and the clock.
+    # Only when the account setup record says finished (and nothing else ends keep-awake) does it also
+    # read the setup screen result, in a separate instance with a time limit
+    # ($script:PDEspResultTimeoutSeconds): a failure or timeout there falls back to restoring. The
+    # logging-only power policy and System log reads run after the decision: while keeping the device
+    # awake, before "Keeping the device awake"; when restoring, only once keep-awake has been removed,
+    # so they can never delay or block a restore.
     $reason = $null
     if ($Force) { $reason = 'restore requested (-Force)' }
 
@@ -1911,9 +2054,9 @@ function Invoke-PDEspRestore {
     # plan change, the hours limit after the first user is seen, or the days limit end it.
     if ($state.Forced) {
         Write-Log "Forced mode (applied with -Force outside Autopilot account setup): the account setup record is ignored; keep-awake ends $($state.KeepAwakeHours) hour(s) after the first signed-in user is seen, after $($state.MaxDays) day(s), or with -Remove."
-    } elseif (-not $reason) {
-        if (Test-PDAccountSetupFinished -FirstSync @(Get-PDFirstSyncInfo)) { $reason = 'account setup finished' }
     }
+    $setupFinished = $false
+    if ((-not $state.Forced) -and (-not $reason)) { $setupFinished = Test-PDAccountSetupFinished -FirstSync @(Get-PDFirstSyncInfo) }
 
     $userText = 'no signed-in user'
     if (-not $reason) {
@@ -1940,11 +2083,45 @@ function Invoke-PDEspRestore {
         $reason = "absolute limit reached ($($state.MaxDays) day(s) since keep-awake was applied)"
     }
 
+    # The account setup record says finished. Windows also writes that when account setup FAILED and
+    # the setup screen offers Try again: then keep-awake stays on, so Try again runs with the device
+    # awake (the hours and days limits above and the plan check still end it).
+    $setupText = 'account setup has not finished'
+    if ($state.Forced) { $setupText = 'forced mode' }
+    if ((-not $reason) -and $setupFinished) {
+        $esp = Get-PDEspSetupResult -State $state
+        switch ($esp.Result) {
+            'Succeeded' {
+                $reason = 'account setup finished'
+            }
+            'ExitedAfterFailure' {
+                $reason = 'account setup finished (the setup screen was left after a failure)'
+            }
+            'Failed' {
+                $setupText = 'account setup failed on the setup screen (Try again or Reset)'
+                if ([string]$esp.FailedRecordId -ne [string]$state.AccountSetupFailedRecordId) {
+                    Write-Log "Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds, $($state.KeepAwakeHours) hour(s) after the first sign-in, or after $($state.MaxDays) day(s)." 'WARNING'
+                    $state.AccountSetupFailedRecordId = $esp.FailedRecordId
+                    $null = Write-PDEspState -State $state -Quiet
+                }
+            }
+            'InProgress' {
+                $setupText = 'account setup is running again on the setup screen (Try again)'
+            }
+            'None' {
+                Write-Log "The setup screen result was not found in the Shell-Core log; restoring because the account setup record says finished."
+                $reason = 'account setup finished'
+            }
+            default {
+                Write-Log "The setup screen result could not be read ($($esp.Error)); restoring because the account setup record says finished." 'WARNING'
+                $reason = 'account setup finished'
+            }
+        }
+    }
+
     if (-not $reason) {
         $seenText = 'not yet'
         if ($null -ne $state.FirstUserSeenUtc) { $seenText = ConvertTo-PDIsoUtc -Date $state.FirstUserSeenUtc }
-        $setupText = 'account setup has not finished'
-        if ($state.Forced) { $setupText = 'forced mode' }
         # Read only, for the log (never throws; its state.json fields are logging only).
         try { $null = Invoke-PDEspDiagnostics -State $state -NowUtc $now } catch { }
         Write-Log "Keeping the device awake: $setupText; $userText; first user seen: $seenText; applied: $(ConvertTo-PDIsoUtc -Date $state.AppliedUtc). Nothing changed."
@@ -1952,14 +2129,16 @@ function Invoke-PDEspRestore {
     }
 
     Write-Log "Restoring: $reason."
+    # The moment keep-awake ends: the final read counts only sleep up to here.
+    $endedUtc = Get-PDUtcNow
     $code = Restore-PDEspPowerPlan -State $state
     if ($code -ne 0) { return $code }
     # Keep-awake is removed (plan back, task and work folder gone). Only now the final read of the
     # System log (to the end of the period, not saved: state.json is gone) and the summary line; the
     # state is still in memory. Never throws.
     try {
-        $final = Invoke-PDEspDiagnostics -State $state -NowUtc $now -SleepOnly -NoSave -MaxRounds $script:PDPowerEventMaxRoundsFinal
-        $null = Write-PDKeepAwakeSummary -State $state -NowUtc $now -SleepReadOk ([bool]$final.SleepReadOk) -SleepComplete ([bool]$final.SleepComplete)
+        $final = Invoke-PDEspDiagnostics -State $state -NowUtc $now -SleepOnly -NoSave -MaxRounds $script:PDPowerEventMaxRoundsFinal -CutoffUtc $endedUtc
+        $null = Write-PDKeepAwakeSummary -State $state -NowUtc $now -SleepReadOk ([bool]$final.SleepReadOk) -SleepComplete ([bool]$final.SleepComplete) -EndUtc $endedUtc
     } catch { }
     return $code
 }
@@ -2002,7 +2181,8 @@ function Get-PDRestoreFunctionNames {
         'Get-PDPowerPolicyResult', 'Get-PDPowerPolicySourceText', 'Format-PDPowerPolicyFinding',
         'Write-PDPowerPolicyReport', 'Format-PDPowerPolicyChange', 'ConvertTo-PDPowerEvent',
         'Get-PDSystemLogRecordRange', 'Get-PDPowerEventsAfter', 'Invoke-PDSleepCheck', 'Invoke-PDEspDiagnostics',
-        'Write-PDKeepAwakeSummary'
+        'Write-PDKeepAwakeSummary', 'Invoke-PDWithTimeout', 'Get-PDEspProgressRecords', 'Get-PDEspSetupClassification',
+        'Get-PDEspSetupResult'
     )
 }
 
