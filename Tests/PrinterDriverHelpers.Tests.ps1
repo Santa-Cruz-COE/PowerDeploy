@@ -342,6 +342,32 @@ Add-TestCase 'H18' 'CSV to JSON: only rows marked Include are converted; Include
     Assert-Equal 'Old1' (@((Get-Content -LiteralPath $json -Raw | ConvertFrom-Json).printers | ForEach-Object PrinterName) -join ',') 'an older CSV without Include converts every row'
 }
 
+Add-TestCase 'H19' 'conflicts sheet: one row per differing printer or driver, Replace unticked; ticked rows read back as the choices' {
+    $f = New-MergeFixture
+    $plan = Get-PDPrinterDataMergePlan -Live $f.Live -Export $f.Export
+    $rows = @(ConvertTo-PDMergeConflictSheet -Plan $plan)
+    Assert-Equal 2 $rows.Count 'BETA (printer) and DRV2 (driver)'
+    Assert-Equal 'Replace,Type,Name,Changed,Current,Exported' (($rows[0].PSObject.Properties | ForEach-Object Name) -join ',') 'columns in order'
+    Assert-Equal 'N|N' (($rows | ForEach-Object Replace) -join '|') 'nothing ticked to start with'
+    $beta = $rows | Where-Object Name -eq 'BETA'
+    Assert-Equal 'Printer' $beta.Type ''
+    Assert-Equal 'PortName | PrinterIP' $beta.Changed 'only the fields that differ'
+    Assert-Equal '010.000.000.002 | 10.0.0.2' $beta.Current 'current values, same order'
+    Assert-Equal '010.000.000.009 | 10.0.0.9' $beta.Exported 'exported values, same order'
+
+    $sheet = Join-Path $script:TempRoot 'conflicts.csv'
+    $rows | Export-Csv -LiteralPath $sheet -NoTypeInformation -Encoding UTF8
+    $edited = @(Import-Csv -LiteralPath $sheet)
+    ($edited | Where-Object Name -eq 'BETA').Replace = ' yes '
+    $choice = Get-PDMergeConflictChoices -Rows $edited
+    Assert-Equal 'BETA' ($choice.Printers -join ',') 'the ticked printer'
+    Assert-Equal 0 @($choice.Drivers).Count 'the unticked driver is kept'
+    $m = Merge-PDPrinterData -Live $f.Live -Export $f.Export -ReplacePrinters $choice.Printers -ReplaceDrivers $choice.Drivers
+    Assert-Equal '10.0.0.9' (@($m.Data.printers | Where-Object PrinterName -eq 'Beta')[0].PrinterIP) 'the ticked printer is replaced'
+    Assert-Equal 'printers/Drivers/HP/two.zip' (@($m.Data.drivers | Where-Object PresetDriver -eq 'DRV2')[0].DriverZip) 'the unticked driver is unchanged'
+    Assert-Equal 0 @((Get-PDMergeConflictChoices -Rows @())).Printers.Count 'an empty sheet chooses nothing'
+}
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------

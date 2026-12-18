@@ -294,3 +294,47 @@ function Test-PDPrinterData {
     # Callers wrap the result in @(): no problems = an empty list.
     return $problems
 }
+
+function ConvertTo-PDMergeConflictSheet {
+    <#
+      One sheet row per printer or driver that is already in PrinterData.json with different details,
+      for the admin to tick Replace on:
+        Replace (N) | Type (Printer / Driver) | Name | Changed (the fields that differ) |
+        Current (their values in PrinterData.json) | Exported (their values from the print server)
+      Several changed fields are joined with " | " in the same order in all three columns.
+    #>
+    param([Parameter(Mandatory = $true)]$Plan)
+
+    $rows = @()
+    foreach ($kind in @('Printer', 'Driver')) {
+        $items = if ($kind -eq 'Printer') { @($Plan.ChangedPrinters) } else { @($Plan.ChangedDrivers) }
+        foreach ($i in $items) {
+            if ($null -eq $i) { continue }
+            $fields = @($i.Differences | ForEach-Object { ([string]$_ -split ':', 2)[0] })
+            $rows += [PSCustomObject][ordered]@{
+                Replace  = 'N'
+                Type     = $kind
+                Name     = [string]$i.Key
+                Changed  = $fields -join ' | '
+                Current  = (@($fields | ForEach-Object { [string]$i.Existing.$_ }) -join ' | ')
+                Exported = (@($fields | ForEach-Object { [string]$i.Exported.$_ }) -join ' | ')
+            }
+        }
+    }
+    return $rows
+}
+
+function Get-PDMergeConflictChoices {
+    <#
+      Reads the ticked rows back from that sheet: { Printers = names to replace; Drivers = codes to
+      replace }. Replace counts as ticked for Y, Yes, X, TRUE or 1 (any case), like the bulk sheets.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+
+    $yes = @('y', 'yes', 'x', 'true', '1')
+    $ticked = @($Rows | Where-Object { $_ -and $yes -contains ([string]$_.Replace).Trim().ToLowerInvariant() })
+    return [PSCustomObject]@{
+        Printers = @($ticked | Where-Object { ([string]$_.Type).Trim() -ieq 'Printer' } | ForEach-Object { ([string]$_.Name).Trim() } | Where-Object { $_ })
+        Drivers  = @($ticked | Where-Object { ([string]$_.Type).Trim() -ieq 'Driver' }  | ForEach-Object { ([string]$_.Name).Trim() } | Where-Object { $_ })
+    }
+}

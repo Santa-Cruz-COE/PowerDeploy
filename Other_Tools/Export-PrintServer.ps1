@@ -15,8 +15,9 @@ With -ExistingPrinterData (a downloaded copy of the current PrinterData.json; Se
   <out>\PrinterData_Update\<name>           a copy with this server's printers and drivers merged in,
                                             ready to upload in place of the current file
   <out>\PrinterData_Update\Original\<name>  the current file as downloaded, to restore if needed
-For a printer or driver that already exists but differs, it asks: keep all existing (the
-default), replace all, or decide one by one. -NoPause keeps all existing without asking.
+For printers and drivers that already exist but differ: with -EditSheet they open in a sheet
+(PrinterData_Update\Already-in-PrinterData.csv) to tick Replace on; otherwise it asks keep all
+existing (the default), replace all, or decide one by one. -NoPause keeps all existing.
 #>
 
 param(
@@ -26,10 +27,12 @@ param(
     [switch]$NoPause,
     # A downloaded copy of the current PrinterData.json: the export is merged into a copy of it.
     [string]$ExistingPrinterData,
-    # Opens the exported CSV for review and returns $true when it is saved, $false to cancel.
-    # Setup passes its sheet editor (Excel, LibreOffice, a built-in editor window, or Notepad).
-    # Without it, the review is a pause while the CSV is edited in any program.
-    [scriptblock]$ReviewCsv
+    # Opens a sheet for editing: called with (path, kind) and returns $true when it is saved, $false to
+    # cancel. Kinds: PrintServerExport (the printer list to review) and PrintServerConflicts (printers
+    # and drivers already in PrinterData.json, to tick Replace on). Setup passes its sheet editor
+    # (Excel, LibreOffice, a built-in editor window, or Notepad). Without it, the review is a pause
+    # while the CSV is edited in any program, and the conflicts are a keep / replace prompt.
+    [scriptblock]$EditSheet
 )
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -94,11 +97,10 @@ Write-Host "Step 1 of $($StepCount): exporting printer queues from $ServerName" 
 & "$PSScriptRoot\Export-PrinterServer-CSV.ps1" -ComputerName $ComputerName -OutputPath $CsvPath
 if (!(Test-Path -LiteralPath $CsvPath)) { throw "No printers were exported from $ServerName. See the messages above." }
 
-if ($ReviewCsv -and -not $NoPause) {
+if ($EditSheet -and -not $NoPause) {
     Write-Host ""
-    Write-Host "Review the printers to migrate: untick Include (or set it to N) for any printer that should stay" -ForegroundColor Yellow
-    Write-Host "on the print server, and fix names or details if needed." -ForegroundColor Yellow
-    if (-not (& $ReviewCsv $CsvPath)) {
+    Write-Host "User Step 1: Choose which printers to stage for migration: on the spreadsheet that opens, untick Include (or set it to N) for any printer that should not be imported, and fix names or details if needed. After this, you will be able to review and compare to your present PrinterData.json." -ForegroundColor Yellow
+    if (-not (& $EditSheet $CsvPath 'PrintServerExport')) {
         Write-Warning "Cancelled. Nothing was converted, packaged or merged. The exported list is at $CsvPath"
         return
     }
@@ -165,8 +167,21 @@ if ($ExistingPrinterData) {
         Write-Host ("  Drivers : {0} new, {1} already there unchanged, {2} already there with different details" -f $Plan.NewDrivers.Count, $Plan.SameDrivers.Count, $Plan.ChangedDrivers.Count)
         foreach ($w in $Plan.IpWarnings) { Write-Warning $w }
 
-        $ReplacePrinters = Read-ReplaceChoice -What 'printer(s) are' -Items $Plan.ChangedPrinters
-        $ReplaceDrivers  = Read-ReplaceChoice -What 'driver(s) are' -Items $Plan.ChangedDrivers
+        if (($Plan.ChangedPrinters.Count + $Plan.ChangedDrivers.Count) -and $EditSheet -and -not $NoPause) {
+            # The decisions go in a sheet (same editor as the review): tick Replace, the rest are kept.
+            $SheetPath = Join-Path $UpdateDir 'Already-in-PrinterData.csv'
+            ConvertTo-PDMergeConflictSheet -Plan $Plan | Export-Csv -LiteralPath $SheetPath -NoTypeInformation -Encoding UTF8
+            Write-Host ""
+            Write-Host ("User Step 2: Review conflicts. {0} printer(s) and {1} driver(s) are already in your PrinterData.json with different data than your print server import." -f $Plan.ChangedPrinters.Count, $Plan.ChangedDrivers.Count) -ForegroundColor Yellow
+            Write-Host "In the spreadsheet that opens, tick (or set to Y) in the Replace column for each one printer should be updated with the incoming data from your print server. Unticked ones stay exactly as they are in your live PrinterData.json." -ForegroundColor Yellow
+            if (-not (& $EditSheet $SheetPath 'PrintServerConflicts')) { throw [System.OperationCanceledException]::new('cancelled in the sheet') }
+            $Choice = Get-PDMergeConflictChoices -Rows @(Import-Csv -LiteralPath $SheetPath)
+            $ReplacePrinters = $Choice.Printers
+            $ReplaceDrivers  = $Choice.Drivers
+        } else {
+            $ReplacePrinters = Read-ReplaceChoice -What 'printer(s) are' -Items $Plan.ChangedPrinters
+            $ReplaceDrivers  = Read-ReplaceChoice -What 'driver(s) are' -Items $Plan.ChangedDrivers
+        }
         $Merged = Merge-PDPrinterData -Live $Live -Export $Data -ReplacePrinters $ReplacePrinters -ReplaceDrivers $ReplaceDrivers
 
         # UTF-8 without a byte-order mark, like a file saved from the Azure portal.
@@ -184,6 +199,9 @@ if ($ExistingPrinterData) {
             Write-Warning "Fix these in the updated copy before uploading it:"
             foreach ($pr in $Problems) { Write-Host ("    {0}{1}" -f $pr, $(if ($Before -contains $pr) { '  (already in your current file)' } else { '' })) }
         }
+    } catch [System.OperationCanceledException] {
+        Write-Warning "Cancelled. No updated PrinterData.json was written; the export itself is complete."
+        $Merged = $null
     } catch {
         Write-Warning "Could not build the updated PrinterData.json: $($_.Exception.Message)"
         $Merged = $null

@@ -408,7 +408,7 @@ Another server can be read from your workstation without administrator rights on
 
 Setup also asks: "Would you like to automatically update your PrinterData.json from your blob?" Answer yes, and Setup downloads your current `PrinterData.json` (with the storage settings already on the PC) and, after the export, adds the server's printers and drivers to a copy of it:
 - A printer or driver that is new is added. One already in the file with the same details is left as it is.
-- For printers (matched by name) or drivers (matched by code) already in the file with **different** details, Setup lists the differences and asks: keep all as they are (the default), replace all with the exported details, or decide one by one. Replacing keeps any extra fields you added by hand.
+- Printers (matched by name) and drivers (matched by code) already in the file with **different** details open in a sheet, in the same editor as the review (`PrinterData_Update\Already-in-PrinterData.csv`): one row each, with the fields that differ and their current and exported values. Tick **Replace** for each one that should take the exported details; unticked ones stay exactly as they are. (Run outside Setup, the script asks instead: keep all, replace all, or one by one.) Replacing keeps any extra fields you added by hand.
 - A printer whose IP address is already used by a printer with another name is flagged.
 - The updated copy is checked before you upload it: every printer name and driver code once, every printer's driver present, no `PASTE_` placeholders.
 

@@ -732,9 +732,10 @@ NOTE: If yes, the print server export will be compared to your current PrinterDa
     }
 
     Write-Host ""
-    # The review uses the same sheet editor as the bulk tools (Excel, LibreOffice, built-in window, Notepad).
-    $ReviewCsv = { param($Path) Edit-PrinterBulkSheet -Path $Path -Kind 'PrintServerExport' }
-    & $ExportPrintServer_ScriptPath -ComputerName $ServerName -ExistingPrinterData $ExistingPrinterData -ReviewCsv $ReviewCsv
+    # The printer-list review and the already-in-PrinterData decisions use the same sheet editor as the
+    # bulk tools (Excel, LibreOffice, built-in window, Notepad).
+    $EditSheet = { param($Path, $Kind) Edit-PrinterBulkSheet -Path $Path -Kind $Kind }
+    & $ExportPrintServer_ScriptPath -ComputerName $ServerName -ExistingPrinterData $ExistingPrinterData -EditSheet $EditSheet
 
 }
 
@@ -1314,7 +1315,7 @@ Function Wait-PrinterBulkSheet {
 Function Edit-PrinterBulkSheet {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][ValidateSet('Create', 'Delete', 'DeleteApps', 'PrintServerExport')][string]$Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('Create', 'Delete', 'DeleteApps', 'PrintServerExport', 'PrintServerConflicts')][string]$Kind,
         [AllowEmptyCollection()][string[]]$Problems = @()
     )
 
@@ -1391,6 +1392,13 @@ Function Edit-PrinterBulkSheet {
             $Editable = @('PrinterName', 'PrinterIP', 'PortName', 'PresetDriver', 'Model', 'Location', 'Comment', 'Asset', 'Department')
             $Flags    = @('Include')
             $Title    = 'PowerDeploy - Review printers to migrate'
+        } elseif ($Kind -eq 'PrintServerConflicts') {
+            $Instructions = "These printers and drivers are already in your PrinterData.json with different details.`r`n" +
+                            "Tick Replace for each one that should take the details exported from the print server. Unticked ones stay exactly as they are.`r`n" +
+                            "Current = your PrinterData.json; Exported = the print server. When several fields differ, they are separated by |."
+            $Editable = @()
+            $Flags    = @('Replace')
+            $Title    = 'PowerDeploy - Printers and drivers already in PrinterData.json'
         } elseif ($Kind -eq 'Delete') {
             $Instructions = "Tick Delete for every printer app to delete from Intune. Grey columns are for reference only.`r`n" +
                             "Devices that already have a printer keep it; this only cleans up Intune."
