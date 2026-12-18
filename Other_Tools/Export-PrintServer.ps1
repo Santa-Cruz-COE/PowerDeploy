@@ -5,11 +5,18 @@ with each driver's DriverZip path already filled in. Setup.ps1: Printer--Export-
   .\Export-PrintServer.ps1                           # this computer is the print server
   .\Export-PrintServer.ps1 -ComputerName PRINTSRV    # read a remote print server (drivers come from its print$ share)
 
-Changes nothing on the print server, uploads nothing, and never touches the live PrinterData.json.
+Changes nothing on the print server and uploads nothing.
 Output:
   <out>\<SERVER>.printers.csv          queues (editable before conversion)
-  <out>\<SERVER>.PrinterData.json      printers[] and drivers[] to merge into PrinterData.json
+  <out>\<SERVER>.PrinterData.json      printers[] and drivers[] from this server only
   <out>\printers\Drivers\<Vendor>\     driver zips, laid out like the blob paths in the JSON
+
+With -ExistingPrinterData (a downloaded copy of the current PrinterData.json; Setup downloads it):
+  <out>\PrinterData_Update\<name>           a copy with this server's printers and drivers merged in,
+                                            ready to upload in place of the current file
+  <out>\PrinterData_Update\Original\<name>  the current file as downloaded, to restore if needed
+For a printer or driver that already exists but differs, it asks: keep all existing (the
+default), replace all, or decide one by one. -NoPause keeps all existing without asking.
 #>
 
 param(
@@ -17,9 +24,12 @@ param(
     [string]$OutputDirectory,
     # Do not stop for a CSV review between export and conversion.
     [switch]$NoPause,
-    # A local copy of the live PrinterData.json. Report-only: lists printer names and driver
-    # codes that would clash when the export is merged into it. Nothing is changed.
-    [string]$ExistingPrinterData
+    # A downloaded copy of the current PrinterData.json: the export is merged into a copy of it.
+    [string]$ExistingPrinterData,
+    # Opens the exported CSV for review and returns $true when it is saved, $false to cancel.
+    # Setup passes its sheet editor (Excel, LibreOffice, a built-in editor window, or Notepad).
+    # Without it, the review is a pause while the CSV is edited in any program.
+    [scriptblock]$ReviewCsv
 )
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -35,6 +45,39 @@ if (-not $OutputDirectory) {
 New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).ProviderPath
 
+# Shared brand list, naming, and the PrinterData.json merge (one copy for every printer-driver tool).
+$PrinterDriverHelpers = "$PSScriptRoot\PrinterDriver_Helpers.ps1"
+if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
+. $PrinterDriverHelpers
+
+$StepCount = if ($ExistingPrinterData) { 4 } else { 3 }
+
+# Asks keep / replace for entries that exist in the current PrinterData.json but differ.
+# Returns the keys to replace. Keep all is the default, so nothing changes by accident.
+function Read-ReplaceChoice {
+    param([string]$What, [object[]]$Items)
+    if (-not $Items.Count) { return @() }
+    Write-Host ""
+    Write-Host "$($Items.Count) $What already in your PrinterData.json with different details:" -ForegroundColor Yellow
+    # One line each, so a long list stays readable before the question.
+    $width = [Math]::Min(40, (@($Items | ForEach-Object { ([string]$_.Key).Length }) | Measure-Object -Maximum).Maximum)
+    foreach ($i in $Items) { Write-Host ("  {0}  {1}" -f ([string]$i.Key).PadRight($width), ($i.Differences -join '; ')) }
+    if ($NoPause) { Write-Host "  Kept as they are (-NoPause)."; return @() }
+    Write-Host "  [K] Keep all as they are in your PrinterData.json (default)"
+    Write-Host "  [R] Replace all with the exported details"
+    Write-Host "  [O] Decide one by one"
+    while ($true) {
+        $a = ([string](Read-Host "K, R or O")).Trim().ToUpperInvariant()
+        if ($a -eq "" -or $a -eq "K") { return @() }
+        if ($a -eq "R") { return @($Items | ForEach-Object { $_.Key }) }
+        if ($a -eq "O") {
+            return @(foreach ($i in $Items) {
+                if (([string](Read-Host "  Replace '$($i.Key)'? (y/n) [n]")).Trim() -ieq "y") { $i.Key }
+            })
+        }
+    }
+}
+
 $CsvPath  = Join-Path $OutputDirectory "$ServerName.printers.csv"
 $JsonPath = Join-Path $OutputDirectory "$ServerName.PrinterData.json"
 
@@ -47,25 +90,34 @@ if ($IsRemote -and -not (Test-Path "\\$ServerName\print$\x64\PCC" -ErrorAction S
 }
 
 Write-Host ""
-Write-Host "Step 1 of 3: exporting printer queues from $ServerName" -ForegroundColor Cyan
+Write-Host "Step 1 of $($StepCount): exporting printer queues from $ServerName" -ForegroundColor Cyan
 & "$PSScriptRoot\Export-PrinterServer-CSV.ps1" -ComputerName $ComputerName -OutputPath $CsvPath
 if (!(Test-Path -LiteralPath $CsvPath)) { throw "No printers were exported from $ServerName. See the messages above." }
 
-if (-not $NoPause) {
+if ($ReviewCsv -and -not $NoPause) {
     Write-Host ""
-    Write-Host "Review the CSV now: delete rows that should not migrate, fix names, adjust PresetDriver codes." -ForegroundColor Yellow
+    Write-Host "Review the printers to migrate: untick Include (or set it to N) for any printer that should stay" -ForegroundColor Yellow
+    Write-Host "on the print server, and fix names or details if needed." -ForegroundColor Yellow
+    if (-not (& $ReviewCsv $CsvPath)) {
+        Write-Warning "Cancelled. Nothing was converted, packaged or merged. The exported list is at $CsvPath"
+        return
+    }
+} elseif (-not $NoPause) {
+    Write-Host ""
+    Write-Host "Review the CSV now: set Include to N (or delete the row) for printers that should not migrate," -ForegroundColor Yellow
+    Write-Host "and fix names or details if needed." -ForegroundColor Yellow
     Write-Host "  $CsvPath"
     Read-Host "Save and close the file, then press Enter to continue" | Out-Null
 }
 
 Write-Host ""
-Write-Host "Step 2 of 3: converting to JSON" -ForegroundColor Cyan
+Write-Host "Step 2 of $($StepCount): converting to JSON" -ForegroundColor Cyan
 & "$PSScriptRoot\Convert-PrinterCSV-ToJSON.ps1" -CsvPath $CsvPath -OutputPath $JsonPath -NoNextSteps
 if (!(Test-Path -LiteralPath $JsonPath)) { throw "The CSV could not be converted. See the messages above." }
 $Data = Get-Content -LiteralPath $JsonPath -Raw | ConvertFrom-Json
 
 Write-Host ""
-Write-Host "Step 3 of 3: packaging drivers" -ForegroundColor Cyan
+Write-Host "Step 3 of $($StepCount): packaging drivers" -ForegroundColor Cyan
 $Names = @($Data.drivers | ForEach-Object { $_.DriverName } | Where-Object { $_ } | Select-Object -Unique)
 $ZipByName = @{}
 if ($Names.Count) {
@@ -94,48 +146,69 @@ Write-Host "  Output folder : $OutputDirectory"
 if ($Missing.Count) {
     Write-Warning "No zip was built for: $($Missing -join ', '). Their DriverZip is still a PASTE_ placeholder in the JSON."
 }
-# The installer refuses a PrinterName that appears twice, and a PresetDriver that appears twice
-# hands it more than one driver entry. Both compare case-insensitively (-eq), so this does too.
+$Merged = $null
 if ($ExistingPrinterData) {
     Write-Host ""
+    Write-Host "Step 4 of 4: adding these printers and drivers to a copy of your PrinterData.json" -ForegroundColor Cyan
     try {
-        $Live = Get-Content -LiteralPath $ExistingPrinterData -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $LiveNames   = @($Live.printers | ForEach-Object { [string]$_.PrinterName })
-        $LiveCodes   = @($Live.drivers  | ForEach-Object { [string]$_.PresetDriver })
-        $NameClashes = @($Data.printers | Where-Object { $LiveNames -contains [string]$_.PrinterName } | ForEach-Object { $_.PrinterName })
-        $CodeClashes = @($Data.drivers  | Where-Object { $LiveCodes -contains [string]$_.PresetDriver } | ForEach-Object { $_.PresetDriver })
-        # Same driver already in the catalog under another code: reuse that code instead of adding a second entry.
-        $SameDriver  = @(foreach ($d in $Data.drivers) {
-            if ($CodeClashes -contains $d.PresetDriver) { continue }
-            $match = @($Live.drivers | Where-Object { [string]$_.DriverName -eq [string]$d.DriverName } | ForEach-Object { $_.PresetDriver })
-            if ($match.Count) { "$($d.PresetDriver)  ->  already in the catalog as: $($match -join ', ')" }
-        })
+        $LeafName   = Split-Path -Leaf $ExistingPrinterData
+        $UpdateDir  = Join-Path $OutputDirectory 'PrinterData_Update'
+        $UpdatePath = Join-Path $UpdateDir $LeafName
+        $BackupPath = Join-Path (Join-Path $UpdateDir 'Original') $LeafName
+        New-Item -ItemType Directory -Path (Split-Path $BackupPath -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath $ExistingPrinterData -Destination $BackupPath -Force
 
-        if (-not ($NameClashes.Count -or $CodeClashes.Count -or $SameDriver.Count)) {
-            Write-Host "No clashes with $ExistingPrinterData." -ForegroundColor Green
-        } else {
-            Write-Host "CLASHES WITH THE LIVE PrinterData.json ($ExistingPrinterData)" -ForegroundColor Yellow
-            if ($NameClashes.Count) {
-                Write-Warning "$($NameClashes.Count) printer name(s) already exist. Merged as-is, installs of these printers stop with an error. Drop or rename them:"
-                $NameClashes | ForEach-Object { Write-Host "    $_" }
-            }
-            if ($CodeClashes.Count) {
-                Write-Warning "$($CodeClashes.Count) PresetDriver code(s) already exist. Keep one entry per code:"
-                $CodeClashes | ForEach-Object { Write-Host "    $_" }
-            }
-            if ($SameDriver.Count) {
-                Write-Host "  These drivers are already in the catalog under another code. To reuse it, point the printers at that code and drop the new driver entry:"
-                $SameDriver | ForEach-Object { Write-Host "    $_" }
-            }
+        $Live = Get-Content -LiteralPath $BackupPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $Plan = Get-PDPrinterDataMergePlan -Live $Live -Export $Data
+
+        Write-Host ("  Printers: {0} new, {1} already there unchanged, {2} already there with different details" -f $Plan.NewPrinters.Count, $Plan.SamePrinters.Count, $Plan.ChangedPrinters.Count)
+        Write-Host ("  Drivers : {0} new, {1} already there unchanged, {2} already there with different details" -f $Plan.NewDrivers.Count, $Plan.SameDrivers.Count, $Plan.ChangedDrivers.Count)
+        foreach ($w in $Plan.IpWarnings) { Write-Warning $w }
+
+        $ReplacePrinters = Read-ReplaceChoice -What 'printer(s) are' -Items $Plan.ChangedPrinters
+        $ReplaceDrivers  = Read-ReplaceChoice -What 'driver(s) are' -Items $Plan.ChangedDrivers
+        $Merged = Merge-PDPrinterData -Live $Live -Export $Data -ReplacePrinters $ReplacePrinters -ReplaceDrivers $ReplaceDrivers
+
+        # UTF-8 without a byte-order mark, like a file saved from the Azure portal.
+        [IO.File]::WriteAllText($UpdatePath, ($Merged.Data | ConvertTo-Json -Depth 30), (New-Object Text.UTF8Encoding($false)))
+
+        Write-Host ""
+        Write-Host "  Updated copy written: $UpdatePath" -ForegroundColor Green
+        Write-Host ("    printers added {0}, replaced {1}; drivers added {2}, replaced {3}" -f $Merged.AddedPrinters.Count, $Merged.ReplacedPrinters.Count, $Merged.AddedDrivers.Count, $Merged.ReplacedDrivers.Count)
+        if ($Merged.UnusedDrivers.Count) { Write-Host "    not added (no printer in the file uses them): $($Merged.UnusedDrivers -join ', ')" }
+
+        $Before   = @(Test-PDPrinterData -Data $Live)
+        $Problems = @(Test-PDPrinterData -Data $Merged.Data)
+        if ($Problems.Count) {
+            Write-Host ""
+            Write-Warning "Fix these in the updated copy before uploading it:"
+            foreach ($pr in $Problems) { Write-Host ("    {0}{1}" -f $pr, $(if ($Before -contains $pr) { '  (already in your current file)' } else { '' })) }
         }
     } catch {
-        Write-Warning "Could not check against '$ExistingPrinterData': $($_.Exception.Message)"
+        Write-Warning "Could not build the updated PrinterData.json: $($_.Exception.Message)"
+        $Merged = $null
     }
 }
 
 Write-Host ""
 Write-Host "NEXT STEPS:" -ForegroundColor Yellow
-Write-Host "  1. Upload the 'Drivers' folder (inside the 'printers' folder above) into the 'printers' blob container. Check the JSON to confirm expected path for each driver."
-Write-Host "  2. Merge printers[] and drivers[] from $ServerName.PrinterData.json into the live PrinterData.json in your Azure Blob."
-Write-Host "     NOTE: Every PrinterName and every PresetDriver must appear only once after the merge."
-Write-Host "  3. Do testing. We recommend at least 1 printer per driver on a before wider deployment."
+if ($Merged) {
+    $n = 1
+    if ($Merged.ZipsNeeded.Count) {
+        Write-Host "  $n. Upload these driver zips to blob storage first, each to the path shown (container/path):"
+        foreach ($z in $Merged.ZipsNeeded) { Write-Host ("       {0}  ->  {1}" -f (Join-Path $OutputDirectory ($z -replace '/', '\')), $z) }
+        $n++
+    }
+    Write-Host "  $n. Replace PrinterData.json in blob storage with the updated copy: in the Azure portal, open the"
+    Write-Host "     container that holds it, choose Upload, select the file below, and tick 'Overwrite if files already exist'."
+    Write-Host "       $UpdatePath"
+    Write-Host "     Upload it soon: a change someone else makes to PrinterData.json in the meantime would be overwritten."
+    Write-Host "     To undo, upload the original the same way: $BackupPath"
+    $n++
+    Write-Host "  $n. Do testing. We recommend at least 1 printer per driver on a test device before wider deployment."
+} else {
+    Write-Host "  1. Upload the 'Drivers' folder (inside the 'printers' folder above) into the 'printers' blob container. Check the JSON to confirm expected path for each driver."
+    Write-Host "  2. Merge printers[] and drivers[] from $ServerName.PrinterData.json into the live PrinterData.json in your Azure Blob."
+    Write-Host "     NOTE: Every PrinterName and every PresetDriver must appear only once after the merge."
+    Write-Host "  3. Do testing. We recommend at least 1 printer per driver on a test device before wider deployment."
+}

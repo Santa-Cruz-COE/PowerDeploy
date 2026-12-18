@@ -720,16 +720,21 @@ Function Printer--Export-From-PrintServer {
     $ServerName = ([string](Read-Host "Print server name (leave blank if this computer is the print server)")).Trim().TrimStart('\')
 
     Write-Log ""
-    Write-Log "Optional: the path to a downloaded copy of the live PrinterData.json."
-    Write-Log "Printer names and driver codes that already exist in it are listed at the end, so the merge does not create duplicates."
-    $ExistingPrinterData = ([string](Read-Host "PrinterData.json path (leave blank to skip)")).Trim().Trim('"').Trim("'")
-    while ($ExistingPrinterData -and -not (Test-Path -LiteralPath $ExistingPrinterData -PathType Leaf)) {
-        Write-Log "No file at '$ExistingPrinterData'." "ERROR"
-        $ExistingPrinterData = ([string](Read-Host "PrinterData.json path (leave blank to skip)")).Trim().Trim('"').Trim("'")
+    $ExistingPrinterData = $null
+    $UpdateNote = @"
+NOTE: If yes, the print server export will be compared to your current PrinterData.json from blob storage. For any printer or driver already in the file with different details, you will be asked whether to keep or replace it. Nothing is uploaded back automatically, you will need to upload the finished JSON yourself.
+"@
+    if (Read-GraphUploadYesNo -Question "Would you like to automatically update your PrinterData.json from your blob?" -Default $true -Note $UpdateNote) {
+        $ExistingPrinterData = Get-PrinterBulkJsonPath -Source Blob
+        if (-not $ExistingPrinterData) {
+            Write-Log "No PrinterData.json to update. The export continues; it ends with this server's printers in a file of their own." 'WARNING'
+        }
     }
 
     Write-Host ""
-    & $ExportPrintServer_ScriptPath -ComputerName $ServerName -ExistingPrinterData $ExistingPrinterData
+    # The review uses the same sheet editor as the bulk tools (Excel, LibreOffice, built-in window, Notepad).
+    $ReviewCsv = { param($Path) Edit-PrinterBulkSheet -Path $Path -Kind 'PrintServerExport' }
+    & $ExportPrintServer_ScriptPath -ComputerName $ServerName -ExistingPrinterData $ExistingPrinterData -ReviewCsv $ReviewCsv
 
 }
 
@@ -1309,7 +1314,7 @@ Function Wait-PrinterBulkSheet {
 Function Edit-PrinterBulkSheet {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][ValidateSet('Create', 'Delete', 'DeleteApps')][string]$Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('Create', 'Delete', 'DeleteApps', 'PrintServerExport')][string]$Kind,
         [AllowEmptyCollection()][string[]]$Problems = @()
     )
 
@@ -1379,6 +1384,13 @@ Function Edit-PrinterBulkSheet {
             $Editable = @('RequiredGroups', 'AvailableGroups')
             $Flags    = @('Include')
             $Title    = 'PowerDeploy - Bulk create printers'
+        } elseif ($Kind -eq 'PrintServerExport') {
+            $Instructions = "Untick Include for every printer that should stay on the print server; only ticked printers are migrated.`r`n" +
+                            "White columns can be edited: PrinterName is the name users see; PresetDriver links a printer to its driver (printers that share a driver share the code).`r`n" +
+                            "Grey columns come from the print server and are for reference only."
+            $Editable = @('PrinterName', 'PrinterIP', 'PortName', 'PresetDriver', 'Model', 'Location', 'Comment', 'Asset', 'Department')
+            $Flags    = @('Include')
+            $Title    = 'PowerDeploy - Review printers to migrate'
         } elseif ($Kind -eq 'Delete') {
             $Instructions = "Tick Delete for every printer app to delete from Intune. Grey columns are for reference only.`r`n" +
                             "Devices that already have a printer keep it; this only cleans up Intune."

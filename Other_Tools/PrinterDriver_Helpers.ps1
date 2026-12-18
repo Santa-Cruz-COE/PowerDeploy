@@ -1,6 +1,7 @@
 <#
-Shared naming rules for printer drivers: the brand list, the blob folder a driver zip goes
-in, the suggested PresetDriver code, and the print-server name suffix.
+Shared rules for printer drivers: the brand list, the blob folder a driver zip goes in, the
+suggested PresetDriver code, the print-server name suffix, and merging a print-server export into
+a copy of PrinterData.json.
 
 Loaded (dot-sourced) by:
     Export-PrinterServer-CSV.ps1, Export-PrinterServer-Drivers.ps1,
@@ -109,4 +110,187 @@ function Get-ServerSuffix {
 
     if ($Name -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $Name = ($Name -split '\.')[0] }
     return ($Name -replace '[^A-Za-z0-9]+', '_').Trim('_').ToUpper()
+}
+
+# ---------------------------------------------------------------------------
+# Merging a print-server export into a copy of PrinterData.json
+# ---------------------------------------------------------------------------
+# Nothing here reads or writes files or blob storage, and nothing asks questions: the caller
+# loads both JSON objects, asks keep/replace, and writes the result.
+#
+# The printer installer matches PrinterName and PresetDriver with -eq: case-insensitive, but
+# spaces count. Every comparison here does exactly the same, so "Lib " and "Lib" stay different.
+
+function Get-PDPrinterDataKey {
+    param([object]$Value)
+    if ($null -eq $Value) { return '' }
+    return ([string]$Value).ToLowerInvariant()
+}
+
+function Get-PDPrinterDataDifferences {
+    # "Field: old -> new" for each of $Fields whose values differ between two entries.
+    param($Old, $New, [string[]]$Fields)
+    $out = @()
+    foreach ($f in $Fields) {
+        $a = [string]$Old.$f; $b = [string]$New.$f
+        if ((Get-PDPrinterDataKey $a) -ne (Get-PDPrinterDataKey $b)) { $out += "${f}: '$a' -> '$b'" }
+    }
+    return ,$out
+}
+
+function Get-PDPrinterDataMergePlan {
+    <#
+      Compares an export with the current PrinterData.json, without changing either.
+        Printers, matched by PrinterName: new / identical / changed (PortName, PrinterIP or
+        PresetDriver differ).
+        Drivers, matched by PresetDriver: new / identical / changed (DriverName, INFFile or
+        DriverZip differ).
+        IpWarnings: an exported printer whose IP is already used by a printer with another name.
+    #>
+    param([Parameter(Mandatory = $true)]$Live, [Parameter(Mandatory = $true)]$Export)
+
+    $liveByName = @{}
+    foreach ($p in @($Live.printers)) { $k = Get-PDPrinterDataKey $p.PrinterName; if ($k -and -not $liveByName.ContainsKey($k)) { $liveByName[$k] = $p } }
+    $liveByCode = @{}
+    foreach ($d in @($Live.drivers)) { $k = Get-PDPrinterDataKey $d.PresetDriver; if ($k -and -not $liveByCode.ContainsKey($k)) { $liveByCode[$k] = $d } }
+
+    $plan = [PSCustomObject]@{
+        NewPrinters = @(); SamePrinters = @(); ChangedPrinters = @()
+        NewDrivers  = @(); SameDrivers  = @(); ChangedDrivers  = @()
+        IpWarnings  = @()
+    }
+
+    $seen = @{}
+    foreach ($p in @($Export.printers)) {
+        if ($null -eq $p) { continue }
+        $k = Get-PDPrinterDataKey $p.PrinterName
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        if (-not $liveByName.ContainsKey($k)) { $plan.NewPrinters += $p }
+        else {
+            $diff = Get-PDPrinterDataDifferences -Old $liveByName[$k] -New $p -Fields @('PortName', 'PrinterIP', 'PresetDriver')
+            if ($diff.Count) { $plan.ChangedPrinters += [PSCustomObject]@{ Key = [string]$p.PrinterName; Existing = $liveByName[$k]; Exported = $p; Differences = $diff } }
+            else { $plan.SamePrinters += $p }
+        }
+        $ip = Get-PDPrinterDataKey $p.PrinterIP
+        if ($ip) {
+            foreach ($lp in @($Live.printers | Where-Object { (Get-PDPrinterDataKey $_.PrinterIP) -eq $ip -and (Get-PDPrinterDataKey $_.PrinterName) -ne $k })) {
+                $plan.IpWarnings += "'$($p.PrinterName)' has the same IP address ($($p.PrinterIP)) as existing printer '$($lp.PrinterName)'."
+            }
+        }
+    }
+
+    $seen = @{}
+    foreach ($d in @($Export.drivers)) {
+        if ($null -eq $d) { continue }
+        $k = Get-PDPrinterDataKey $d.PresetDriver
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        if (-not $liveByCode.ContainsKey($k)) { $plan.NewDrivers += $d }
+        else {
+            $diff = Get-PDPrinterDataDifferences -Old $liveByCode[$k] -New $d -Fields @('DriverName', 'INFFile', 'DriverZip')
+            # Blob paths are case-sensitive, so a DriverZip that differs only in case is a change.
+            if (-not $diff.Count -and [string]$liveByCode[$k].DriverZip -cne [string]$d.DriverZip) { $diff = @("DriverZip: '$($liveByCode[$k].DriverZip)' -> '$($d.DriverZip)'") }
+            if ($diff.Count) { $plan.ChangedDrivers += [PSCustomObject]@{ Key = [string]$d.PresetDriver; Existing = $liveByCode[$k]; Exported = $d; Differences = $diff } }
+            else { $plan.SameDrivers += $d }
+        }
+    }
+    return $plan
+}
+
+function Set-PDPrinterDataFields {
+    # Copies every field of $From onto $To. Fields only $To has (hand-added notes) are kept.
+    param($To, $From)
+    foreach ($prop in $From.PSObject.Properties) {
+        if ($To.PSObject.Properties[$prop.Name]) { $To.($prop.Name) = $prop.Value }
+        else { $To | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value }
+    }
+}
+
+function Merge-PDPrinterData {
+    <#
+      Returns a merged COPY of $Live (other top-level fields kept) plus what changed.
+        New printers are added. An existing printer is replaced only when its name is in
+        -ReplacePrinters, otherwise kept as it is.
+        A new driver is added only if a printer in the merged result uses its code. An existing
+        driver is replaced only when its code is in -ReplaceDrivers.
+        ZipsNeeded: the DriverZip of every driver added or replaced (those must be uploaded).
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Live,
+        [Parameter(Mandatory = $true)]$Export,
+        [string[]]$ReplacePrinters = @(),
+        [string[]]$ReplaceDrivers = @()
+    )
+
+    $merged = $Live | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    $printers = New-Object System.Collections.ArrayList
+    foreach ($p in @($merged.printers)) { if ($null -ne $p) { [void]$printers.Add($p) } }
+    $drivers = New-Object System.Collections.ArrayList
+    foreach ($d in @($merged.drivers)) { if ($null -ne $d) { [void]$drivers.Add($d) } }
+
+    # Blank keys are dropped: "keep all" arrives as $null, which would otherwise become one
+    # blank key and replace a printer or driver whose name or code is blank.
+    $replaceP = @($ReplacePrinters | Where-Object { $_ } | ForEach-Object { Get-PDPrinterDataKey $_ })
+    $replaceD = @($ReplaceDrivers  | Where-Object { $_ } | ForEach-Object { Get-PDPrinterDataKey $_ })
+    $result = [PSCustomObject]@{ Data = $null; AddedPrinters = @(); ReplacedPrinters = @(); AddedDrivers = @(); ReplacedDrivers = @(); UnusedDrivers = @(); ZipsNeeded = @() }
+
+    foreach ($p in @($Export.printers)) {
+        if ($null -eq $p) { continue }
+        $k = Get-PDPrinterDataKey $p.PrinterName
+        $existing = $printers | Where-Object { (Get-PDPrinterDataKey $_.PrinterName) -eq $k } | Select-Object -First 1
+        if (-not $existing) {
+            [void]$printers.Add(($p | ConvertTo-Json -Depth 10 | ConvertFrom-Json)); $result.AddedPrinters += [string]$p.PrinterName
+        } elseif ($k -and $replaceP -contains $k) {
+            Set-PDPrinterDataFields -To $existing -From $p; $result.ReplacedPrinters += [string]$p.PrinterName
+        }
+    }
+
+    $used = @($printers | ForEach-Object { Get-PDPrinterDataKey $_.PresetDriver } | Where-Object { $_ })
+    foreach ($d in @($Export.drivers)) {
+        if ($null -eq $d) { continue }
+        $k = Get-PDPrinterDataKey $d.PresetDriver
+        $existing = $drivers | Where-Object { (Get-PDPrinterDataKey $_.PresetDriver) -eq $k } | Select-Object -First 1
+        if (-not $existing) {
+            if ($used -contains $k) {
+                [void]$drivers.Add(($d | ConvertTo-Json -Depth 10 | ConvertFrom-Json)); $result.AddedDrivers += [string]$d.PresetDriver; $result.ZipsNeeded += [string]$d.DriverZip
+            } else { $result.UnusedDrivers += [string]$d.PresetDriver }
+        } elseif ($k -and $replaceD -contains $k) {
+            Set-PDPrinterDataFields -To $existing -From $d; $result.ReplacedDrivers += [string]$d.PresetDriver; $result.ZipsNeeded += [string]$d.DriverZip
+        }
+    }
+
+    # Assigned directly: routing a one-item list through an if/else expression would unwrap it
+    # into a single object, and the saved file would hold "printers": { } instead of a list.
+    if ($merged.PSObject.Properties['printers']) { $merged.printers = @($printers) } else { $merged | Add-Member -NotePropertyName printers -NotePropertyValue @($printers) }
+    if ($merged.PSObject.Properties['drivers'])  { $merged.drivers  = @($drivers) }  else { $merged | Add-Member -NotePropertyName drivers  -NotePropertyValue @($drivers) }
+    $result.ZipsNeeded = @($result.ZipsNeeded | Where-Object { $_ -and $_ -notlike '*PASTE_*' } | Select-Object -Unique)
+    $result.Data = $merged
+    return $result
+}
+
+function Test-PDPrinterData {
+    <#
+      Problems that would break printer installs from this PrinterData.json:
+        a PrinterName or PresetDriver that appears more than once, a printer whose PresetDriver
+        has no driver entry, and a DriverZip that is still a PASTE_ placeholder.
+    #>
+    param([Parameter(Mandatory = $true)]$Data)
+
+    $problems = @()
+    foreach ($g in (@($Data.printers) | Where-Object { $_ } | Group-Object { Get-PDPrinterDataKey $_.PrinterName } | Where-Object { $_.Name -and $_.Count -gt 1 })) {
+        $problems += "Printer name '$($g.Group[0].PrinterName)' appears $($g.Count) times."
+    }
+    foreach ($g in (@($Data.drivers) | Where-Object { $_ } | Group-Object { Get-PDPrinterDataKey $_.PresetDriver } | Where-Object { $_.Name -and $_.Count -gt 1 })) {
+        $problems += "Driver code '$($g.Group[0].PresetDriver)' appears $($g.Count) times."
+    }
+    $codes = @(@($Data.drivers) | Where-Object { $_ } | ForEach-Object { Get-PDPrinterDataKey $_.PresetDriver })
+    foreach ($p in @($Data.printers | Where-Object { $_ -and (Get-PDPrinterDataKey $_.PresetDriver) })) {
+        if ($codes -notcontains (Get-PDPrinterDataKey $p.PresetDriver)) { $problems += "Printer '$($p.PrinterName)' uses driver code '$($p.PresetDriver)', which has no driver entry." }
+    }
+    foreach ($d in @($Data.drivers | Where-Object { $_ -and ([string]$_.DriverZip) -like '*PASTE_*' })) {
+        $problems += "Driver '$($d.PresetDriver)' has no driver zip yet (DriverZip is a PASTE_ placeholder)."
+    }
+    # Callers wrap the result in @(): no problems = an empty list.
+    return $problems
 }

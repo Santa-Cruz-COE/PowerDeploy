@@ -102,6 +102,19 @@ Try {
         return
     }
 
+    # --- Include column: only printers marked yes are migrated ---------------
+    # Same yes values as the bulk tools' sheets: Y, Yes, X, TRUE, 1 (any case). A CSV without the
+    # column (older exports) migrates every row.
+    if ($rows[0].PSObject.Properties.Name -contains 'Include') {
+        $leftOut = @($rows | Where-Object { @('y', 'yes', 'x', 'true', '1') -notcontains ([string]$_.Include).Trim().ToLowerInvariant() })
+        $rows    = @($rows | Where-Object { @('y', 'yes', 'x', 'true', '1') -contains ([string]$_.Include).Trim().ToLowerInvariant() })
+        if ($leftOut.Count) { Write-Host ("Left out (Include not ticked): {0}" -f (($leftOut | ForEach-Object { $_.PrinterName }) -join ', ')) }
+        if ($rows.Count -eq 0) {
+            Write-Warning "No printer is marked Include. Nothing to convert."
+            return
+        }
+    }
+
     # --- Work out which extra columns to carry into printers[] ------------
     #
     # Column rules:
@@ -112,7 +125,7 @@ Try {
     #   - A column that is completely empty across all rows is dropped entirely,
     #     so unused sample columns never clutter the JSON.
     #   - Within a kept column, blank cells are omitted from that one object.
-    $mapped = @('PrinterName','PortName','PrinterIP','PresetDriver','DriverName','INFFile')
+    $mapped = @('Include','PrinterName','PortName','PrinterIP','PresetDriver','DriverName','INFFile')
     $allColumns = $rows[0].PSObject.Properties.Name
 
     $extraColumns = @($allColumns | Where-Object {

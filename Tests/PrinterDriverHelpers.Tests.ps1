@@ -209,6 +209,139 @@ Add-TestCase 'H10' 'CSV to JSON: the declared maker picks the placeholder folder
     Assert-True (-not ((Get-Content -LiteralPath $json -Raw) -match 'Manufacturer')) 'Manufacturer_EXCLUDED is not written to the JSON'
 }
 
+# --- Merging an export into a copy of PrinterData.json ----------------------
+
+function New-MergeFixture {
+    $live = @'
+{
+  "Version": 3,
+  "printers": [
+    { "PrinterName": "Alpha", "PortName": "010.000.000.001", "PrinterIP": "10.0.0.1", "PresetDriver": "DRV1" },
+    { "PrinterName": "Beta",  "PortName": "010.000.000.002", "PrinterIP": "10.0.0.2", "PresetDriver": "DRV1", "Model": "hand note" }
+  ],
+  "drivers": [
+    { "PresetDriver": "DRV1", "DriverName": "Driver One", "INFFile": "one.inf", "DriverZip": "printers/Drivers/HP/one.zip" },
+    { "PresetDriver": "DRV2", "DriverName": "Driver Two", "INFFile": "two.inf", "DriverZip": "printers/Drivers/HP/two.zip" }
+  ]
+}
+'@ | ConvertFrom-Json
+    $export = @'
+{
+  "printers": [
+    { "PrinterName": "Alpha", "PortName": "010.000.000.001", "PrinterIP": "10.0.0.1", "PresetDriver": "drv1" },
+    { "PrinterName": "BETA",  "PortName": "010.000.000.009", "PrinterIP": "10.0.0.9", "PresetDriver": "DRV1" },
+    { "PrinterName": "Gamma", "PortName": "010.000.000.001", "PrinterIP": "10.0.0.1", "PresetDriver": "DRV3" }
+  ],
+  "drivers": [
+    { "PresetDriver": "DRV1", "DriverName": "Driver One", "INFFile": "one.inf", "DriverZip": "printers/Drivers/HP/one.zip" },
+    { "PresetDriver": "DRV2", "DriverName": "Driver Two", "INFFile": "two.inf", "DriverZip": "printers/Drivers/HP/TWO.zip" },
+    { "PresetDriver": "DRV3", "DriverName": "Driver Three", "INFFile": "three.inf", "DriverZip": "printers/Drivers/HID/three.zip" },
+    { "PresetDriver": "DRV4", "DriverName": "Driver Four", "INFFile": "four.inf", "DriverZip": "printers/Drivers/HP/four.zip" }
+  ]
+}
+'@ | ConvertFrom-Json
+    return @{ Live = $live; Export = $export }
+}
+
+Add-TestCase 'H12' 'merge plan: new / unchanged / different, matched case-insensitively; same-IP warning' {
+    $f = New-MergeFixture
+    $plan = Get-PDPrinterDataMergePlan -Live $f.Live -Export $f.Export
+    Assert-Equal 'Gamma' (@($plan.NewPrinters | ForEach-Object PrinterName) -join ',') 'new printers'
+    Assert-Equal 'Alpha' (@($plan.SamePrinters | ForEach-Object PrinterName) -join ',') 'Alpha is unchanged (driver code differs only in case)'
+    Assert-Equal 'BETA' (@($plan.ChangedPrinters | ForEach-Object Key) -join ',') 'Beta matched as BETA'
+    Assert-Equal 2 @($plan.ChangedPrinters[0].Differences).Count 'PortName and PrinterIP differ'
+    Assert-Equal 1 @($plan.IpWarnings).Count 'Gamma has Alpha''s IP'
+    Assert-Equal 'DRV1' (@($plan.SameDrivers | ForEach-Object PresetDriver) -join ',') ''
+    Assert-Equal 'DRV2' (@($plan.ChangedDrivers | ForEach-Object Key) -join ',') 'a DriverZip differing only in case is a change (blob paths are case-sensitive)'
+    Assert-Equal 'DRV3,DRV4' (@($plan.NewDrivers | ForEach-Object PresetDriver) -join ',') ''
+}
+
+Add-TestCase 'H13' 'merge, keep all: existing entries untouched, only used new drivers added, input not modified' {
+    $f = New-MergeFixture
+    $before = $f.Live | ConvertTo-Json -Depth 10
+    $m = Merge-PDPrinterData -Live $f.Live -Export $f.Export
+    Assert-Equal $before ($f.Live | ConvertTo-Json -Depth 10) 'the current file object is not changed'
+    Assert-Equal 'Alpha,Beta,Gamma' (@($m.Data.printers | ForEach-Object PrinterName) -join ',') 'Gamma appended; Beta keeps its name'
+    Assert-Equal '10.0.0.2' (@($m.Data.printers | Where-Object PrinterName -eq 'Beta')[0].PrinterIP) 'Beta kept'
+    Assert-Equal 'DRV1,DRV2,DRV3' (@($m.Data.drivers | ForEach-Object PresetDriver) -join ',') 'DRV4 is used by no printer, so not added'
+    Assert-Equal 'printers/Drivers/HP/two.zip' (@($m.Data.drivers | Where-Object PresetDriver -eq 'DRV2')[0].DriverZip) 'DRV2 kept'
+    Assert-Equal 'DRV4' (@($m.UnusedDrivers) -join ',') ''
+    Assert-Equal 'printers/Drivers/HID/three.zip' (@($m.ZipsNeeded) -join ',') 'only the added driver''s zip must be uploaded'
+    Assert-Equal 3 $m.Data.Version 'other top-level fields are kept'
+}
+
+Add-TestCase 'H14' 'merge, replace chosen: exported details win, hand-added fields stay' {
+    $f = New-MergeFixture
+    $m = Merge-PDPrinterData -Live $f.Live -Export $f.Export -ReplacePrinters @('beta') -ReplaceDrivers @('drv2')
+    $beta = @($m.Data.printers | Where-Object { $_.PrinterName -eq 'Beta' })[0]
+    Assert-Equal '10.0.0.9' $beta.PrinterIP 'replaced'
+    Assert-Equal 'hand note' $beta.Model 'a field only the current file has is kept'
+    Assert-Equal 'printers/Drivers/HP/TWO.zip' (@($m.Data.drivers | Where-Object PresetDriver -eq 'DRV2')[0].DriverZip) 'driver replaced'
+    Assert-Equal 'BETA' (@($m.ReplacedPrinters) -join ',') ''
+    Assert-Equal 'printers/Drivers/HID/three.zip,printers/Drivers/HP/TWO.zip' ((@($m.ZipsNeeded) | Sort-Object) -join ',') 'added and replaced drivers need their zips uploaded'
+    Assert-Equal 3 @($m.Data.printers).Count 'no duplicate printer created'
+}
+
+Add-TestCase 'H15' 'PrinterData check: duplicate names and codes, missing driver entry, PASTE_ placeholder' {
+    $clean = (New-MergeFixture).Live
+    Assert-Equal 0 @(Test-PDPrinterData -Data $clean).Count 'a clean file has no problems'
+    $bad = @'
+{ "printers": [
+    { "PrinterName": "A", "PresetDriver": "X" }, { "PrinterName": "a", "PresetDriver": "X" },
+    { "PrinterName": "B", "PresetDriver": "MISSING" }, { "PrinterName": "C", "DriverName": "own", "INFFile": "o.inf", "DriverZip": "p/o.zip" } ],
+  "drivers": [
+    { "PresetDriver": "X", "DriverZip": "printers/Drivers/HP/x.zip" }, { "PresetDriver": "x", "DriverZip": "printers/Drivers/HP/x.zip" },
+    { "PresetDriver": "Y", "DriverZip": "printers/Drivers/HP/PASTE_ZIP_FILENAME_HERE.zip" } ] }
+'@ | ConvertFrom-Json
+    $p = @(Test-PDPrinterData -Data $bad)
+    Assert-Equal 4 $p.Count ("problems: " + ($p -join ' | '))
+    Assert-True ($p -match "Printer name 'A' appears 2 times") 'duplicate name, case-insensitive'
+    Assert-True ($p -match "Driver code 'X' appears 2 times") 'duplicate code, case-insensitive'
+    Assert-True ($p -match "'MISSING', which has no driver entry") 'missing driver entry'
+    Assert-True ($p -match "'Y' has no driver zip yet") 'placeholder'
+}
+
+Add-TestCase 'H16' 'a one-printer file stays a list after merging and saving' {
+    $live = '{ "printers": [ { "PrinterName": "Solo", "PrinterIP": "10.0.0.7", "PresetDriver": "D" } ], "drivers": [ { "PresetDriver": "D", "DriverZip": "printers/Drivers/HP/d.zip" } ] }' | ConvertFrom-Json
+    $export = '{ "printers": [], "drivers": [] }' | ConvertFrom-Json
+    $json = (Merge-PDPrinterData -Live $live -Export $export).Data | ConvertTo-Json -Depth 30
+    Assert-True ($json -match '"printers":\s*\[') "printers is still a JSON array: $json"
+    Assert-True ($json -match '"drivers":\s*\[') 'drivers is still a JSON array'
+    Assert-Equal 1 @(($json | ConvertFrom-Json).printers).Count ''
+}
+
+Add-TestCase 'H17' 'edge cases: blank names under keep all, spaces count like the installer, repeats count once, no placeholder upload' {
+    $live = '{ "printers": [ { "PrinterName": "", "PortName": "keep" }, { "PrinterName": "Lib ", "PrinterIP": "10.0.0.3", "PresetDriver": "D1 " } ], "drivers": [ { "PresetDriver": "D1", "DriverZip": "printers/Drivers/HP/d1.zip" } ] }' | ConvertFrom-Json
+    $export = '{ "printers": [ { "PrinterName": "", "PortName": "CHANGED" }, { "PrinterName": "Lib", "PrinterIP": "10.0.0.4", "PresetDriver": "D2" }, { "PrinterName": "lib", "PrinterIP": "10.0.0.5", "PresetDriver": "D2" } ], "drivers": [ { "PresetDriver": "D2", "DriverZip": "printers/Drivers/HP/PASTE_ZIP_FILENAME_HERE.zip" } ] }' | ConvertFrom-Json
+    $m = Merge-PDPrinterData -Live $live -Export $export -ReplacePrinters $null -ReplaceDrivers $null
+    Assert-Equal 'keep' (@($m.Data.printers)[0].PortName) 'keep all never touches a blank-named printer'
+    Assert-Equal 'Lib' (($m.AddedPrinters) -join ',') '"Lib" is not "Lib " (the installer compares spaces too), and "lib" repeats it'
+    Assert-Equal 0 @($m.ZipsNeeded).Count 'a PASTE_ placeholder is never listed for upload'
+    Assert-True ((@(Test-PDPrinterData -Data $live)) -match "'D1 ', which has no driver entry") 'a code that differs only by a space is reported, as the installer would not find it'
+    $plan = Get-PDPrinterDataMergePlan -Live $live -Export $export
+    Assert-Equal 1 @($plan.NewPrinters | Where-Object { $_.PrinterName -ieq 'lib' }).Count 'a name repeated in the export counts once'
+}
+Add-TestCase 'H18' 'CSV to JSON: only rows marked Include are converted; Include never reaches the JSON; no column = all rows' {
+    $convert = $script:Tools | Where-Object { $_ -like '*Convert-PrinterCSV-ToJSON.ps1' }
+    $csv  = Join-Path $script:TempRoot 'include.csv'
+    $json = Join-Path $script:TempRoot 'include.json'
+    $row = { param($inc, $name) [PSCustomObject]@{ Include = $inc; PrinterName = $name; PrinterIP = '10.0.0.1'; PortName = '010.000.000.001'; PresetDriver = 'D-WIN-X64-PRINTSRV'; DriverName = 'HP Universal Printing PCL 6'; INFFile = 'a.inf' } }
+    @((& $row 'Y' 'Keep1'), (& $row 'N' 'Drop1'), (& $row ' yes ' 'Keep2'), (& $row '' 'Drop2'), (& $row 'x' 'Keep3')) | Export-Csv -LiteralPath $csv -NoTypeInformation
+    & $convert -CsvPath $csv -OutputPath $json -NoNextSteps 6>&1 | Out-Null
+    $data = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
+    Assert-Equal 'Keep1,Keep2,Keep3' (@($data.printers | ForEach-Object PrinterName) -join ',') 'Y, yes and x are included; N and blank are left out'
+    Assert-True (-not ((Get-Content -LiteralPath $json -Raw) -match '"Include"')) 'Include is not written to the JSON'
+
+    @((& $row 'N' 'Drop1')) | Export-Csv -LiteralPath $csv -NoTypeInformation
+    Remove-Item -LiteralPath $json -Force
+    & $convert -CsvPath $csv -OutputPath $json -NoNextSteps 6>&1 3>&1 | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath $json)) 'nothing ticked: no JSON is written'
+
+    @((& $row 'N' 'Old1')) | Select-Object * -ExcludeProperty Include | Export-Csv -LiteralPath $csv -NoTypeInformation
+    & $convert -CsvPath $csv -OutputPath $json -NoNextSteps 6>&1 | Out-Null
+    Assert-Equal 'Old1' (@((Get-Content -LiteralPath $json -Raw | ConvertFrom-Json).printers | ForEach-Object PrinterName) -join ',') 'an older CSV without Include converts every row'
+}
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------

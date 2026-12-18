@@ -98,6 +98,8 @@ Try {
         #   everything else - carried into each printer object, unless empty in every row.
         $paddedIP = Get-PaddedIP -IP $ip
         $results += [PSCustomObject]@{
+            # Y = migrate this printer. Set to N (or untick it in the editor) to leave it out.
+            Include                  = 'Y'
             PrinterName              = $printer.Name
             PrinterIP                = $ip
             PortName                 = if ($paddedIP) { $paddedIP } else { $printer.PortName }
