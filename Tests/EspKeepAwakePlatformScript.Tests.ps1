@@ -193,6 +193,7 @@ function New-PDFakeDevice {
         EspThrows     = $false
         EspHang       = $false
         EspReads      = New-Object System.Collections.Generic.List[string]
+        NowQueue      = New-Object System.Collections.Generic.List[datetime]
     }
     $script:LogLines = @()
     Reset-PDTestConstants
@@ -257,7 +258,15 @@ function Invoke-PDPowerCfg {
 }
 
 function Test-PDIsElevated { return [bool]$script:Fake.Elevated }
-function Get-PDUtcNow { return $script:Fake.Now }
+# Fake.NowQueue: times handed out one per call (then Fake.Now stays at the last one), so a case can
+# tell apart the start of a restore check and the restore moment.
+function Get-PDUtcNow {
+    if (($null -ne $script:Fake.NowQueue) -and ($script:Fake.NowQueue.Count -gt 0)) {
+        $script:Fake.Now = $script:Fake.NowQueue[0]
+        $script:Fake.NowQueue.RemoveAt(0)
+    }
+    return $script:Fake.Now
+}
 function Get-PDFirstSyncInfo { return @($script:Fake.FirstSync) }
 function Get-PDInteractiveUserName { return [string]$script:Fake.UserName }
 
@@ -320,7 +329,7 @@ function Get-PDEspProgressRecords {
 }
 $script:FakeEspId = 500
 function New-PDFakeEsp {
-    param([Parameter(Mandatory = $true)][ValidateSet('Started', 'Success', 'Failed', 'Exiting')][string]$Step, [string]$Category = 'AccountSetupCategory')
+    param([Parameter(Mandatory = $true)][ValidateSet('Started', 'Success', 'Failed', 'Exiting')][string]$Step, [string]$Category = 'AccountSetupCategory', [object]$AtUtc = $null)
     $script:FakeEspId += 2
     $name = 'CommercialOOBE_ESPProgress_Page_Exiting'
     $message = 'BootstrapStatus: Exiting page normally.'
@@ -329,9 +338,14 @@ function New-PDFakeEsp {
         'Success' { $name = 'CommercialOOBE_ESPProgress_Category_Success'; $message = "BootstrapStatus: Category $Category succeeded." }
         'Failed'  { $name = 'CommercialOOBE_ESPProgress_Category_Failed'; $message = "BootstrapStatus: Category $Category failed." }
     }
-    return [pscustomobject]@{ RecordId = [long]$script:FakeEspId; TimeCreated = (Get-Date); Name = $name; Value = ('{"message":"' + $message + '","errorCode":0}') }
+    # Logged at AtUtc, else at the fake clock's time (local time, like EventLogRecord.TimeCreated).
+    $when = $AtUtc
+    if (($null -eq $when) -and ($script:Fake -is [hashtable]) -and ($script:Fake.Now -is [datetime])) { $when = $script:Fake.Now }
+    $created = Get-Date
+    if ($null -ne $when) { $created = ([DateTime]::SpecifyKind([datetime]$when, [DateTimeKind]::Utc)).ToLocalTime() }
+    return [pscustomobject]@{ RecordId = [long]$script:FakeEspId; TimeCreated = $created; Name = $name; Value = ('{"message":"' + $message + '","errorCode":0}') }
 }
-function Add-PDFakeEsp { param([string[]]$Steps) foreach ($s in $Steps) { $parts = $s -split ':'; $category = 'AccountSetupCategory'; if ($parts.Count -gt 1) { $category = $parts[1] }; $script:Fake.EspRecords.Add((New-PDFakeEsp -Step $parts[0] -Category $category)) } }
+function Add-PDFakeEsp { param([string[]]$Steps, [object]$AtUtc = $null) foreach ($s in $Steps) { $parts = $s -split ':'; $category = 'AccountSetupCategory'; if ($parts.Count -gt 1) { $category = $parts[1] }; $script:Fake.EspRecords.Add((New-PDFakeEsp -Step $parts[0] -Category $category -AtUtc $AtUtc)) } }
 # The device phase as the setup screen logs it (it ends with a Page_Exiting too).
 $script:EspDevicePhase = @('Started:DevicePreparationCategory', 'Success:DevicePreparationCategory', 'Started:DeviceSetupCategory', 'Success:DeviceSetupCategory', 'Exiting')
 # Other providers write to the System log too: their records take record numbers.
@@ -2610,7 +2624,9 @@ Add-TestCase 'P17' 'cleared log refilled past the cursor, cleared log whose new 
 }
 
 function Set-PDFakeSetupDone { $script:Fake.FirstSync = @(New-PDFirstSync -Skip -1 -Users @(New-PDFirstSyncUser -Done 1)) }
-$script:FailedWarning = '[WARNING] Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds, 8 hour(s) after the first sign-in, or after 30 day(s).'
+# The failure warning for a failure logged at FailedUtc (3-day hold, 30-day limit).
+function Get-PDFailedWarning { param([datetime]$FailedUtc) return "[WARNING] Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds or the setup screen is left, 3 day(s) after the latest failure ($(ConvertTo-PDIsoUtc -Date $FailedUtc.AddHours(72)) at the latest; each new failure on the setup screen starts the 3 day(s) again, also when the screen shows the same failure again), 30 day(s) after keep-awake was applied, or if the power plan is changed. Until then the device does not sleep, on battery either." }
+function Get-PDFailedWarnings { return @($script:LogLines | Where-Object { $_ -clike '`[WARNING`] Account setup failed on the setup screen; keep-awake stays on*' }) }
 
 Add-TestCase 'U1' 'setup screen: account setup failed -> stays awake, WARNING once per failure; Try again -> stays awake; then success -> restore' {
     New-PDFakeDevice
@@ -2623,7 +2639,7 @@ Add-TestCase 'U1' 'setup screen: account setup failed -> stays awake, WARNING on
     & $tick 10
     Assert-Equal $script:Temp $script:Fake.Active 'failed: still awake although IsSyncDone = 1'
     Assert-True ($null -ne $script:Fake.Task) 'task kept'
-    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count ('one warning; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq (Get-PDFailedWarning -FailedUtc $t0) }).Count ('one warning; log: ' + ($script:LogLines -join ' | '))
     Assert-Equal 1 (Get-PDLogMatches '*Keeping the device awake: account setup failed on the setup screen (Try again or Reset);*').Count 'decision line'
     Assert-Equal 1 @($script:Fake.EspReads | Where-Object { $_ -ceq (ConvertTo-PDIsoUtc -Date $t0.AddMinutes(-30)) }).Count 'read from AppliedUtc minus 30 minutes'
     $failedId = [long](Read-PDTestState).AccountSetupFailedRecordId
@@ -2631,7 +2647,7 @@ Add-TestCase 'U1' 'setup screen: account setup failed -> stays awake, WARNING on
 
     & $tick 20
     Assert-Equal $script:Temp $script:Fake.Active 'still awake'
-    Assert-Equal 0 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'not warned again for the same failure'
+    Assert-Equal 0 @(Get-PDFailedWarnings).Count 'not warned again for the same failure'
 
     # The screen reloads (device phase again), then Try again: running again.
     Add-PDFakeEsp @('Started:DevicePreparationCategory', 'Success:DevicePreparationCategory', 'Started:DeviceSetupCategory', 'Success:DeviceSetupCategory', 'Started')
@@ -2642,9 +2658,9 @@ Add-TestCase 'U1' 'setup screen: account setup failed -> stays awake, WARNING on
     # It fails again: a new failure, one new warning.
     Add-PDFakeEsp @('Failed')
     & $tick 40
-    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'a new failure is reported once'
+    Assert-Equal 1 @(Get-PDFailedWarnings).Count 'a new failure is reported once'
     & $tick 50
-    Assert-Equal 0 @($script:LogLines | Where-Object { $_ -ceq $script:FailedWarning }).Count 'once'
+    Assert-Equal 0 @(Get-PDFailedWarnings).Count 'once'
 
     # Try again succeeds: restored.
     Add-PDFakeEsp @('Started', 'Success', 'Exiting')
@@ -2704,44 +2720,37 @@ Add-TestCase 'U3' 'setup screen unreadable: no events, a read error, or a read t
     }
 }
 
-Add-TestCase 'U4' 'during a failed setup screen the hours, days and plan rules still end keep-awake (without reading the setup screen); forced mode never reads it' {
-    # Hours after the first sign-in.
+Add-TestCase 'U4' 'during a held failure the days limit and a plan change still restore without reading the setup screen; it is never read while not finished, or in forced mode' {
+    # Days: a failure is recorded first (one read), then the days limit ends it without a read.
     New-PDFakeDevice
     Assert-Equal 0 (Invoke-PDTestApply) 'applied'
     $t0 = $script:Fake.Now
     Set-PDFakeSetupDone
     Add-PDFakeEsp @('Started', 'Failed')
-    $script:Fake.UserName = 'AzureAD\JaneDoe'
     $script:Fake.Now = $t0.AddMinutes(10)
-    Assert-Equal 0 (Invoke-PDEspRestore) 'failed, user seen'
-    Assert-Equal $script:Temp $script:Fake.Active 'still awake'
-    $reads = $script:Fake.EspReads.Count
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failure recorded'
+    Assert-Equal $script:Temp $script:Fake.Active 'held'
+    Assert-Equal 1 $script:Fake.EspReads.Count 'one read'
     $script:LogLines = @()
-    $script:Fake.Now = $t0.AddMinutes(10).AddHours(8).AddMinutes(1)
-    Assert-Equal 0 (Invoke-PDEspRestore) 'hours limit'
-    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'hours limit during a failure'
-    Assert-Equal 1 (Get-PDLogMatches '*Restoring: time limit after sign-in reached*').Count 'hours reason'
-    Assert-Equal $reads $script:Fake.EspReads.Count 'the setup screen was not read'
-
-    # Days.
-    New-PDFakeDevice
-    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
-    Set-PDFakeSetupDone
-    Add-PDFakeEsp @('Started', 'Failed')
-    $script:Fake.Now = $script:Fake.Now.AddDays(30).AddMinutes(1)
+    $script:Fake.Now = $t0.AddDays(30).AddMinutes(1)
     Assert-Equal 0 (Invoke-PDEspRestore) 'days limit'
     Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'days limit during a failure'
-    Assert-Equal 0 $script:Fake.EspReads.Count 'not read (days)'
+    Assert-Equal 1 (Get-PDLogMatches '*Restoring: absolute limit reached*').Count 'days reason'
+    Assert-Equal 1 $script:Fake.EspReads.Count 'not read again (days)'
 
     # Plan changed.
     New-PDFakeDevice -Extra @($script:Custom)
     Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
     Set-PDFakeSetupDone
     Add-PDFakeEsp @('Started', 'Failed')
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failure recorded'
     $script:Fake.Active = $script:Custom
+    $script:Fake.Now = $t0.AddMinutes(20)
     Assert-Equal 0 (Invoke-PDEspRestore) 'plan changed'
     Assert-PDDeviceRestored -ExpectedActive $script:Custom -Why 'plan changed during a failure'
-    Assert-Equal 0 $script:Fake.EspReads.Count 'not read (plan)'
+    Assert-Equal 1 $script:Fake.EspReads.Count 'not read again (plan)'
 
     # Not finished (IsSyncDone not set): never read.
     New-PDFakeDevice
@@ -2750,35 +2759,46 @@ Add-TestCase 'U4' 'during a failed setup screen the hours, days and plan rules s
     Assert-Equal 0 (Invoke-PDEspRestore) 'in progress'
     Assert-Equal 0 $script:Fake.EspReads.Count 'not read while the record says not finished'
 
-    # Forced mode: IsSyncDone ignored, the setup screen never read.
+    # Forced mode: IsSyncDone ignored, the setup screen never read; the hours limit applies as before.
     New-PDFakeDevice
     Set-PDFakeSetupDone
     Assert-Equal 0 (Invoke-PDTestApply -Force) 'forced apply'
+    $t0 = $script:Fake.Now
     $script:Fake.EspThrows = $true
-    $script:Fake.Now = $script:Fake.Now.AddMinutes(10)
+    $script:Fake.UserName = 'AzureAD\JaneDoe'
+    $script:Fake.Now = $t0.AddMinutes(10)
     Assert-Equal 0 (Invoke-PDEspRestore) 'forced check'
     Assert-Equal $script:Temp $script:Fake.Active 'forced: still awake'
-    Assert-Equal 0 $script:Fake.EspReads.Count 'forced: not read'
+    $script:Fake.Now = $t0.AddMinutes(10).AddHours(8).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'forced: hours limit'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'forced, hours limit'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'forced: never read'
 }
 
-Add-TestCase 'U5' 'summary: the period ends when the restore starts; sleep before it counts, sleep after it is only noted' {
+Add-TestCase 'U5' 'summary: the period ends at the restore moment (not at the start of the check); sleep before it counts, sleep after it is only noted' {
     New-PDFakeDevice
     Assert-Equal 0 (Invoke-PDTestApply) 'applied'
     $t0 = $script:Fake.Now
     Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(5)
     Add-PDFakeEvent -Id 507 -AtUtc $t0.AddMinutes(6) -Reason 'Input Keyboard'
-    # Logged after the restore moment (t0 + 10 min) but before the final read, like the 2-second
-    # standby on the error screen.
-    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(10).AddSeconds(2)
+    # Between the start of the check (t0 + 10 min) and the restore moment (t0 + 11.5 min): counted.
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(11)
+    # After the restore moment, before the final read (like the 2-second standby on the error screen).
+    Add-PDFakeEvent -Id 506 -AtUtc $t0.AddMinutes(12)
     Set-PDFakeSetupDone
     Add-PDFakeEsp @('Started', 'Success')
+    $start = $t0.AddMinutes(10)
+    $ended = $t0.AddMinutes(11).AddSeconds(30)
+    $script:Fake.NowQueue.Add($start)
+    $script:Fake.NowQueue.Add($ended)
     $script:LogLines = @()
-    $script:Fake.Now = $t0.AddMinutes(10)
     Assert-Equal 0 (Invoke-PDEspRestore) 'restore'
+    Assert-Equal 0 $script:Fake.NowQueue.Count 'both times used: the check start and the restore moment'
     Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'restored'
-    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] The device went to sleep at $(Get-PDLocalText $t0.AddMinutes(10).AddSeconds(2) -Seconds) (Modern Standby, reason: Idle Timeout), after keep-awake ended." }).Count ('noted; log: ' + ($script:LogLines -join ' | '))
-    Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*while keep-awake was active.').Count 'the sleep before the restore counts'
-    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] Keep-awake was active from $(Get-PDLocalText $t0) to $(Get-PDLocalText $t0.AddMinutes(10)) (local time); the device went to sleep 1 time(s), first at $(Get-PDLocalText $t0.AddMinutes(5) -Seconds)." }).Count 'summary: one sleep, ends at the restore moment'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[INFO] The device went to sleep at $(Get-PDLocalText $t0.AddMinutes(12) -Seconds) (Modern Standby, reason: Idle Timeout), after keep-awake ended." }).Count ('noted; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 2 (Get-PDLogMatches '`[WARNING`] The device went to sleep at*while keep-awake was active.').Count 'the two sleeps before the restore moment count'
+    Assert-True ((Get-PDLocalText $ended) -cne (Get-PDLocalText $start)) 'the test times differ in the summary format'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] Keep-awake was active from $(Get-PDLocalText $t0) to $(Get-PDLocalText $ended) (local time); the device went to sleep 2 time(s), first at $(Get-PDLocalText $t0.AddMinutes(5) -Seconds)." }).Count ('summary ends at the restore moment; log: ' + ($script:LogLines -join ' | '))
 }
 
 Add-TestCase 'U6' 'setup screen classification (pure): order, categories, Try again, Continue anyway' {
@@ -2818,6 +2838,294 @@ Add-TestCase 'U7' 'time limit (shipped Invoke-PDWithTimeout): output returned, e
     Assert-True $timedOut 'TimeoutException'
     Assert-True ($watch.Elapsed.TotalSeconds -lt 10) "returned at the limit, not after the hang ($($watch.Elapsed.TotalSeconds) s)"
 }
+function Get-PDHeldLine { param([datetime]$HoldEnd) return "*; held until $(ConvertTo-PDIsoUtc -Date $HoldEnd) at the latest;*" }
+
+Add-TestCase 'V1' 'hold after a failed account setup: the hours limit after sign-in passes -> still awake (the read shows Failed); failure + 3 days -> restore' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    $script:Fake.UserName = 'AzureAD\JaneDoe'
+    $script:Fake.Now = $t0.AddMinutes(5)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'first sign-in seen'
+    Set-PDFakeSetupDone
+    $failed = $t0.AddMinutes(20)
+    Add-PDFakeEsp @('Started') -AtUtc $t0.AddMinutes(1)
+    Add-PDFakeEsp @('Failed') -AtUtc $failed
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddMinutes(30)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failure'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq (Get-PDFailedWarning -FailedUtc $failed) }).Count ('warning with the hold end; log: ' + ($script:LogLines -join ' | '))
+    $state = Read-PDTestState
+    Assert-Equal $failed (ConvertTo-PDUtcDate $state.AccountSetupFailedUtc) 'failure time recorded'
+
+    # Next morning: well past 8 hours after the first sign-in.
+    $reads = $script:Fake.EspReads.Count
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddHours(16)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'hours limit passed'
+    Assert-Equal $script:Temp $script:Fake.Active 'still held'
+    Assert-Equal ($reads + 1) $script:Fake.EspReads.Count 'the setup screen was read to learn the current result'
+    Assert-Equal 1 (Get-PDLogMatches (Get-PDHeldLine -HoldEnd $failed.AddHours(72))).Count ('decision line names the hold end; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 0 @(Get-PDFailedWarnings).Count 'not warned again'
+
+    # Just before and after failure + 3 days.
+    $script:Fake.Now = $failed.AddHours(72).AddMinutes(-1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'just before the end of the hold'
+    Assert-Equal $script:Temp $script:Fake.Active 'still held at 71:59'
+    $script:LogLines = @()
+    $script:Fake.Now = $failed.AddHours(72).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'hold over'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'failure + 3 days'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq '[INFO] Restoring: the hold after a failed account setup ended (3 day(s) after the failure).' }).Count ('reason; log: ' + ($script:LogLines -join ' | '))
+}
+
+Add-TestCase 'V2' 'hold: Try again during the hold keeps it past the hours limit; a second failure moves the 3 days; success then restores' {
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    $script:Fake.UserName = 'AzureAD\JaneDoe'
+    $script:Fake.Now = $t0.AddMinutes(5)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'first sign-in seen'
+    Set-PDFakeSetupDone
+    $first = $t0.AddMinutes(20)
+    Add-PDFakeEsp @('Started') -AtUtc $t0.AddMinutes(1)
+    Add-PDFakeEsp @('Failed') -AtUtc $first
+    $script:Fake.Now = $t0.AddMinutes(30)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'first failure'
+
+    # Try again, still running at the hours limit.
+    Add-PDFakeEsp @('Started') -AtUtc $t0.AddHours(9)
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddHours(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'Try again running past the hours limit'
+    Assert-Equal $script:Temp $script:Fake.Active 'held while Try again runs'
+    Assert-Equal 1 (Get-PDLogMatches "*Keeping the device awake: account setup is running again on the setup screen (Try again); held until $(ConvertTo-PDIsoUtc -Date $first.AddHours(72)) at the latest;*").Count ('running again; log: ' + ($script:LogLines -join ' | '))
+
+    # It fails again: the 3 days start again from this failure.
+    $second = $t0.AddHours(11)
+    Add-PDFakeEsp @('Failed') -AtUtc $second
+    $script:LogLines = @()
+    $script:Fake.Now = $t0.AddHours(12)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'second failure'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq (Get-PDFailedWarning -FailedUtc $second) }).Count ('new warning; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal $second (ConvertTo-PDUtcDate (Read-PDTestState).AccountSetupFailedUtc) 'hold start moved'
+    $script:Fake.Now = $first.AddHours(72).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) '3 days after the FIRST failure'
+    Assert-Equal $script:Temp $script:Fake.Active 'still held: 3 days count from the second failure'
+
+    # Try again succeeds.
+    Add-PDFakeEsp @('Started', 'Success') -AtUtc $first.AddHours(73)
+    $script:LogLines = @()
+    $script:Fake.Now = $first.AddHours(74)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'success'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'success during the hold'
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Restoring: account setup finished.').Count 'success reason'
+}
+
+Add-TestCase 'V3' 'hold: at the hours limit with a recorded failure, no result, a read error or a timeout restores as before (time limit)' {
+    foreach ($how in @('none', 'throws', 'hangs')) {
+        New-PDFakeDevice
+        Assert-Equal 0 (Invoke-PDTestApply) "$how : applied"
+        $t0 = $script:Fake.Now
+        $script:Fake.UserName = 'AzureAD\JaneDoe'
+        $script:Fake.Now = $t0.AddMinutes(5)
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : first sign-in seen"
+        Set-PDFakeSetupDone
+        Add-PDFakeEsp @('Started', 'Failed') -AtUtc $t0.AddMinutes(20)
+        $script:Fake.Now = $t0.AddMinutes(30)
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : failure recorded"
+        switch ($how) {
+            'none'   { $script:Fake.EspRecords.Clear() }
+            'throws' { $script:Fake.EspThrows = $true }
+            'hangs'  { $script:Fake.EspHang = $true; $script:PDEspResultTimeoutSeconds = 2 }
+        }
+        $script:LogLines = @()
+        $script:Fake.Now = $t0.AddHours(9)
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : hours limit"
+        $watch.Stop()
+        Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why "$how : fallback"
+        Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Restoring: time limit after sign-in reached (8 hour(s)).').Count ("$how : reason; log: " + ($script:LogLines -join ' | '))
+        $expected = switch ($how) {
+            'none'   { '[INFO] The setup screen result was not found in the Shell-Core log; restoring because the time limit after sign-in is reached.' }
+            'throws' { '[WARNING] The setup screen result could not be read (InvalidOperationException); restoring because the time limit after sign-in is reached.' }
+            'hangs'  { '[WARNING] The setup screen result could not be read (no result within 2 second(s)); restoring because the time limit after sign-in is reached.' }
+        }
+        Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq $expected }).Count "$how : logged"
+        if ($how -eq 'hangs') { Assert-True ($watch.Elapsed.TotalSeconds -lt 15) "hangs: within the bound ($([int]$watch.Elapsed.TotalSeconds) s)" }
+    }
+}
+
+Add-TestCase 'V4' 'hold: a state without the failure time (older version) loads and behaves as before; an invalid failure time is ignored' {
+    # A 7d0f597-shape state: AccountSetupFailedRecordId only. No hold: the hours limit restores
+    # without reading the setup screen.
+    New-PDFakeDevice -Extra @($script:Temp) -Active $script:Temp
+    $script:Fake.Task = 'task'
+    [void][System.IO.Directory]::CreateDirectory($script:PDWorkFolder)
+    $t0 = $script:Fake.Now
+    $old = [ordered]@{ OriginalSchemeGuid = $script:Balanced; TempSchemeGuid = $script:Temp; AppliedUtc = (ConvertTo-PDIsoUtc -Date $t0); FirstUserSeenUtc = (ConvertTo-PDIsoUtc -Date $t0.AddMinutes(5)); KeepAwakeHours = 8; MaxDays = 30; DeployMode = 'X'; SourceCommit = 'y'; Forced = $false; AccountSetupFailedRecordId = 1356 }
+    [System.IO.File]::WriteAllText((Join-Path $script:PDWorkFolder 'state.json'), ($old | ConvertTo-Json))
+    $loaded = Read-PDEspState
+    Assert-True ($null -ne $loaded) 'loads'
+    Assert-True ($null -eq $loaded.AccountSetupFailedUtc) 'no failure time'
+    $script:Fake.UserName = 'AzureAD\JaneDoe'
+    $script:Fake.Now = $t0.AddHours(9)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'hours limit'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'older state, hours limit'
+    Assert-Equal 0 $script:Fake.EspReads.Count 'not read: no recorded failure'
+
+    Reset-PDTestConstants
+    $good = @{ OriginalSchemeGuid = $script:Custom; TempSchemeGuid = $script:Temp; AppliedUtc = '2026-12-11T10:20:30Z'; FirstUserSeenUtc = $null; KeepAwakeHours = 8; MaxDays = 30; DeployMode = 'X'; SourceCommit = 'y'; Forced = $false }
+    foreach ($bad in @('x', 5, $true, '2026-12-11 10:20:30')) {
+        $o = @{} + $good; $o['AccountSetupFailedUtc'] = $bad
+        $s = ConvertTo-PDEspState ([pscustomobject]$o)
+        Assert-True ($null -ne $s) "AccountSetupFailedUtc = '$bad' : the state stays valid"
+        Assert-True ($null -eq $s.AccountSetupFailedUtc) "AccountSetupFailedUtc = '$bad' : ignored (no hold)"
+    }
+    $o = @{} + $good; $o['AccountSetupFailedUtc'] = '2026-12-11T11:00:00Z'; $o['AccountSetupFailedRecordId'] = 77
+    $s = ConvertTo-PDEspState ([pscustomobject]$o)
+    Assert-Equal (ConvertTo-PDUtcDate '2026-12-11T11:00:00Z') $s.AccountSetupFailedUtc 'valid failure time kept'
+    Assert-Equal 77 $s.AccountSetupFailedRecordId 'valid failure record kept'
+}
+
+# Sets the recorded failure time in state.json (as an edited file or a clock set back would leave it).
+function Set-PDTestFailureTime { param([datetime]$Utc) $s = Read-PDEspState; $s.AccountSetupFailedUtc = $Utc; Assert-True (Write-PDEspState -State $s) 'failure time written' }
+
+Add-TestCase 'V5' 'hold: a failure time later than now is capped to now (one WARNING, saved; 3 days from now); year 9999 never overflows; -Force, plan change and days still restore cleanly' {
+    # A recorded failure time two days in the future.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started', 'Failed') -AtUtc $t0.AddMinutes(5)
+    $script:Fake.Now = $t0.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failure recorded'
+    Set-PDTestFailureTime -Utc $t0.AddDays(2)
+    $now = $t0.AddMinutes(20)
+    $script:LogLines = @()
+    $script:Fake.Now = $now
+    Assert-Equal 0 (Invoke-PDEspRestore) 'future failure time'
+    Assert-Equal $script:Temp $script:Fake.Active 'held'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] The recorded time of the setup screen failure ($(ConvertTo-PDIsoUtc -Date $t0.AddDays(2))) is later than now ($(ConvertTo-PDIsoUtc -Date $now)); the clock was probably set back. The hold counts from now: 3 day(s), until $(ConvertTo-PDIsoUtc -Date $now.AddHours(72)) at the latest." }).Count ('capped warning; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal $now (ConvertTo-PDUtcDate (Read-PDTestState).AccountSetupFailedUtc) 'capped time saved'
+    Assert-Equal 1 (Get-PDLogMatches (Get-PDHeldLine -HoldEnd $now.AddHours(72))).Count 'held 3 days from now'
+    $script:LogLines = @()
+    $script:Fake.Now = $now.AddMinutes(10)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'next check'
+    Assert-Equal 0 (Get-PDLogMatches '*is later than now*').Count 'warned once'
+    $script:Fake.Now = $now.AddHours(72).AddMinutes(-1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'just before'
+    Assert-Equal $script:Temp $script:Fake.Active 'still held'
+    $script:LogLines = @()
+    $script:Fake.Now = $now.AddHours(72).AddMinutes(1)
+    Assert-Equal 0 (Invoke-PDEspRestore) 'hold over'
+    Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'capped hold over'
+    Assert-Equal 1 (Get-PDLogMatches '`[INFO`] Restoring: the hold after a failed account setup ended (3 day(s) after the failure).').Count 'hold reason'
+
+    # Year 9999 (the largest time state.json can hold): no overflow anywhere.
+    $max = [DateTime]::SpecifyKind([datetime]'9999-12-31T23:59:59', [DateTimeKind]::Utc)
+    foreach ($how in @('check', '-Force', 'plan changed', 'days')) {
+        New-PDFakeDevice -Extra @($script:Custom)
+        Assert-Equal 0 (Invoke-PDTestApply) "$how : applied"
+        $t0 = $script:Fake.Now
+        Set-PDFakeSetupDone
+        Add-PDFakeEsp @('Started', 'Failed') -AtUtc $t0.AddMinutes(5)
+        $script:Fake.Now = $t0.AddMinutes(10)
+        Assert-Equal 0 (Invoke-PDEspRestore) "$how : failure recorded"
+        Set-PDTestFailureTime -Utc $max
+        Assert-Equal $max (Read-PDEspState).AccountSetupFailedUtc "$how : year 9999 stored and read back"
+        $errorsBefore = $Error.Count
+        $script:LogLines = @()
+        $script:Fake.Now = $t0.AddMinutes(20)
+        switch ($how) {
+            'check' {
+                Assert-Equal 0 (Invoke-PDEspRestore) 'check: exit code'
+                Assert-Equal $script:Temp $script:Fake.Active 'check: held'
+                Assert-Equal 1 (Get-PDLogMatches '`[WARNING`] The recorded time of the setup screen failure (9999-12-31T23:59:59Z) is later than now*').Count 'check: capped'
+                Assert-Equal $t0.AddMinutes(20) (ConvertTo-PDUtcDate (Read-PDTestState).AccountSetupFailedUtc) 'check: capped time saved'
+            }
+            '-Force' {
+                Assert-Equal 0 (Invoke-PDEspRestore -Force) '-Force: exit code'
+                Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why '-Force with year 9999'
+                Assert-Equal 0 (Get-PDLogMatches '*is later than now*').Count '-Force: the hold time is not looked at'
+            }
+            'plan changed' {
+                $script:Fake.Active = $script:Custom
+                Assert-Equal 0 (Invoke-PDEspRestore) 'plan changed: exit code'
+                Assert-PDDeviceRestored -ExpectedActive $script:Custom -Why 'plan changed with year 9999'
+                Assert-Equal 0 (Get-PDLogMatches '*is later than now*').Count 'plan changed: the hold time is not looked at'
+            }
+            'days' {
+                $script:Fake.Now = $t0.AddDays(30).AddMinutes(1)
+                Assert-Equal 0 (Invoke-PDEspRestore) 'days: exit code'
+                Assert-PDDeviceRestored -ExpectedActive $script:Balanced -Why 'days limit with year 9999'
+                Assert-Equal 1 (Get-PDLogMatches '*Restoring: absolute limit reached*').Count 'days: reason'
+            }
+        }
+        Assert-Equal $errorsBefore $Error.Count "$how : no error record"
+        Assert-Equal 0 (Get-PDLogMatches '`[ERROR`]*').Count "$how : no ERROR line"
+    }
+
+    # A NEW failure event logged with a time later than now: capped too, 3 days from now.
+    New-PDFakeDevice
+    Assert-Equal 0 (Invoke-PDTestApply) 'applied'
+    $t0 = $script:Fake.Now
+    Set-PDFakeSetupDone
+    Add-PDFakeEsp @('Started') -AtUtc $t0.AddMinutes(1)
+    Add-PDFakeEsp @('Failed') -AtUtc $t0.AddHours(5)
+    $now = $t0.AddMinutes(10)
+    $script:LogLines = @()
+    $script:Fake.Now = $now
+    Assert-Equal 0 (Invoke-PDEspRestore) 'failure logged in the future'
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq "[WARNING] The setup screen failure is logged with a time later than now ($(ConvertTo-PDIsoUtc -Date $t0.AddHours(5))); the clock was probably set back. The hold counts from now." }).Count ('capped new failure; log: ' + ($script:LogLines -join ' | '))
+    Assert-Equal 1 @($script:LogLines | Where-Object { $_ -ceq (Get-PDFailedWarning -FailedUtc $now) }).Count 'failure warning: 3 days from now'
+    Assert-Equal $now (ConvertTo-PDUtcDate (Read-PDTestState).AccountSetupFailedUtc) 'saved as now'
+}
+Add-TestCase 'U8' 'this device, read only: the shipped setup screen reader runs against the live Shell-Core log; the field mapping works on real EventLogRecord objects' {
+    Reset-PDTestConstants
+    $def = @($script:TemplateFunctions | Where-Object { $_.Name -ceq 'Get-PDEspProgressRecords' })[0]
+    $result = & {
+        . ([scriptblock]::Create($def.Extent.Text))
+        $records = @(Get-PDEspProgressRecords -SinceUtc ([DateTime]::UtcNow.AddDays(-400)))
+        $classification = Get-PDEspSetupClassification -Records $records
+        [pscustomobject]@{ Records = $records; Classification = $classification }
+    }
+    foreach ($r in @($result.Records)) {
+        Assert-True ($null -ne (ConvertTo-PDInt64OrNull $r.RecordId)) 'record number'
+        Assert-True ($r.TimeCreated -is [datetime]) 'time'
+        Assert-Like 'CommercialOOBE_ESPProgress_*' $r.Name 'step name'
+    }
+    Assert-True (@('None', 'Succeeded', 'Failed', 'InProgress', 'ExitedAfterFailure') -contains $result.Classification.Result) "well-formed result: $($result.Classification.Result)"
+    Write-Host ("      (this device: {0} setup screen event(s) in the live log; result {1})" -f @($result.Records).Count, $result.Classification.Result) -ForegroundColor DarkGray
+
+    # Mapping on a real EventLogRecord (a Kernel-Power sleep event of this device, read only).
+    $real = @(Get-WinEvent -LogName System -FilterXPath "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=506 or EventID=507)]]" -MaxEvents 1 -ErrorAction SilentlyContinue)
+    if ($real.Count -eq 1) {
+        $mapped = ConvertTo-PDEspProgressRecord -Record $real[0]
+        Assert-Equal ([long]$real[0].RecordId) ([long]$mapped.RecordId) 'real record: record number'
+        Assert-Equal $real[0].TimeCreated $mapped.TimeCreated 'real record: time'
+        Assert-Equal ([string]$real[0].Properties[0].Value) $mapped.Name 'real record: Properties[0]'
+        Assert-Equal ([string]$real[0].Properties[1].Value) $mapped.Value 'real record: Properties[1]'
+    } else {
+        Write-Host '      (no Kernel-Power 506/507 event on this device: real-record mapping not checked)' -ForegroundColor Yellow
+    }
+
+    # Mapping and classification on objects shaped like the setup screen's EventLogRecord.
+    $at = [DateTime]::SpecifyKind([datetime]'2026-12-17T00:37:11', [DateTimeKind]::Utc)
+    $shaped = @(
+        [pscustomobject]@{ RecordId = [long]1034; TimeCreated = $at.AddMinutes(-25).ToLocalTime(); Properties = @([pscustomobject]@{ Value = 'CommercialOOBE_ESPProgress_Category_Started' }, [pscustomobject]@{ Value = '{"message":"BootstrapStatus: Starting category AccountSetupCategory...","errorCode":0}' }) },
+        [pscustomobject]@{ RecordId = [long]1134; TimeCreated = $at.ToLocalTime(); Properties = @([pscustomobject]@{ Value = 'CommercialOOBE_ESPProgress_Category_Failed' }, [pscustomobject]@{ Value = '{"message":"BootstrapStatus: Category AccountSetupCategory failed.","errorCode":0}' }) },
+        [pscustomobject]@{ RecordId = [long]1135; TimeCreated = $at.ToLocalTime(); Properties = @([pscustomobject]@{ Value = 'only one value' }) }
+    )
+    $mapped = @($shaped | ForEach-Object { ConvertTo-PDEspProgressRecord -Record $_ } | Where-Object { $null -ne $_ })
+    Assert-Equal 2 $mapped.Count 'a record without both values is dropped'
+    $c = Get-PDEspSetupClassification -Records $mapped
+    Assert-Equal 'Failed' $c.Result 'failed'
+    Assert-Equal 1134 $c.FailedRecordId 'failed record number'
+    Assert-Equal $at $c.FailedUtc 'failure time in UTC'
+    Assert-True ($null -eq (ConvertTo-PDEspProgressRecord -Record $null)) 'null'
+}
+
 Add-TestCase 'P11' 'this device, read only: the shipped readers run on this engine; record-number counting (one query for both providers) with limits 2, 3 and 100 matches a direct uncapped query' {
     Reset-PDTestConstants
     $names = @('Get-PDPowerEventRecords', 'Get-PDPowerPolicySnapshot', 'Get-PDSystemLogRecordRange')

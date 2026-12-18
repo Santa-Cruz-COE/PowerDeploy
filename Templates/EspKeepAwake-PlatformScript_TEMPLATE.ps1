@@ -51,11 +51,17 @@
         screen did not report a failure. Windows writes IsSyncDone = 1 also when account setup
         FAILED and the setup screen offers Try again / Reset, so the restore check then reads the
         setup screen's own result (Microsoft-Windows-Shell-Core/Operational, event 62407, the latest
-        AccountSetupCategory outcome since keep-awake was applied). Failed: keep-awake stays on (one
-        WARNING per failure), so Try again runs with the device awake; it ends when account setup
-        succeeds (or the screen is left after the failure), or by the limits below. Running again
-        (Try again): stays on. That read runs in a separate PowerShell instance with a 30-second
-        limit; no result, a read error or the time limit restores as before (logged);
+        AccountSetupCategory outcome from 30 minutes before keep-awake was applied). Failed:
+        keep-awake HOLDS (one WARNING per failure), so Try again runs with the device awake, also
+        when a technician comes back the next day. The hold ends when account setup succeeds (or the
+        screen is left after the failure), 3 days after the latest failure (any new failure event
+        starts the 3 days again: Try again failing again, or the screen showing the same failure
+        again; a failure time later than now counts as now), by the days limit, a plan change or
+        -Remove; the hours limit
+        after the first sign-in does not end it. While held, the device does not sleep, on battery
+        either (the critical battery action is unchanged). Running again (Try again): stays on. That
+        read runs in a separate PowerShell instance with a 30-second limit; no result, a read error
+        or the time limit restores as before (logged);
       - the configured number of hours (stamped; default 8) passed since a real user was first
         seen signed in (OOBE's temporary defaultuser0 account does not count);
       - the configured number of days (stamped; default 30) passed since keep-awake was applied
@@ -128,8 +134,9 @@
         checked. The period ends when the restore starts: sleep after that moment is not counted
         (INFO "...after keep-awake ended.").
       state.json keeps LastRecordId, LastOldestRecordId, LastCheckUtc, SleepCount, FirstSleepUtc,
-      PolicyFingerprint and SleepCheckGap for these checks only, and AccountSetupFailedRecordId
-      (the setup screen failure already reported); a missing or invalid value there is ignored.
+      PolicyFingerprint and SleepCheckGap for these checks only, and AccountSetupFailedRecordId /
+      AccountSetupFailedUtc (the latest setup screen failure: reported once, and the start of the
+      hold); a missing or invalid value there is ignored (no hold).
 
     Exit codes: 0 = applied, already active, nothing to do, or (with -Remove) the device is clean;
     1 = not elevated, or anything failed (whatever this run changed was undone).
@@ -231,6 +238,10 @@ function Initialize-PDEspConstants {
     $script:PDEspResultTimeoutSeconds   = 30
     $script:PDEspProgressMarginMinutes  = 30
     $script:PDEspProgressMax            = 50
+    # After a FAILED account setup, keep-awake holds (so Try again runs with the device awake) until
+    # account setup succeeds, at most this many hours after the latest failure. The hours-after-sign-in
+    # limit does not apply while the hold lasts; the days limit and a plan change still end it.
+    $script:PDFailedHoldHours           = 72
 }
 
 # ---------------------------------------------------------------------------
@@ -1123,6 +1134,7 @@ function ConvertTo-PDEspState {
         $recordId = $null
         $oldestId = $null
         $failedId = $null
+        $failedUtc = $null
         try {
             $value = ConvertTo-PDUtcDate $Object.LastCheckUtc
             if ($null -ne $value) { $lastCheck = $value }
@@ -1137,6 +1149,7 @@ function ConvertTo-PDEspState {
             $recordId = ConvertTo-PDRecordNumberOrNull $Object.LastRecordId
             $oldestId = ConvertTo-PDRecordNumberOrNull $Object.LastOldestRecordId
             $failedId = ConvertTo-PDRecordNumberOrNull $Object.AccountSetupFailedRecordId
+            $failedUtc = ConvertTo-PDUtcDate $Object.AccountSetupFailedUtc
         } catch { }
 
         return [pscustomobject]@{
@@ -1157,6 +1170,7 @@ function ConvertTo-PDEspState {
             LastRecordId       = $recordId
             LastOldestRecordId = $oldestId
             AccountSetupFailedRecordId = $failedId
+            AccountSetupFailedUtc = $failedUtc
         }
     } catch {
         return $null
@@ -1222,6 +1236,8 @@ function Write-PDEspState {
         if ($null -ne $State.LastOldestRecordId) { $oldestId = [int64]$State.LastOldestRecordId }
         $failedId = $null
         if ($null -ne $State.AccountSetupFailedRecordId) { $failedId = [int64]$State.AccountSetupFailedRecordId }
+        $failedUtc = $null
+        if ($null -ne $State.AccountSetupFailedUtc) { $failedUtc = ConvertTo-PDIsoUtc -Date $State.AccountSetupFailedUtc }
         $ordered = [ordered]@{
             OriginalSchemeGuid = [string]$State.OriginalSchemeGuid
             TempSchemeGuid     = [string]$State.TempSchemeGuid
@@ -1240,8 +1256,9 @@ function Write-PDEspState {
             SleepCheckGap      = ($State.SleepCheckGap -eq $true)
             LastRecordId       = $recordId
             LastOldestRecordId = $oldestId
-            # The setup screen failure already reported (see Invoke-PDEspRestore).
+            # The latest setup screen failure: reported once, and the start of the hold (see Invoke-PDEspRestore).
             AccountSetupFailedRecordId = $failedId
+            AccountSetupFailedUtc = $failedUtc
         }
         $json = $ordered | ConvertTo-Json
         $path = Get-PDStatePath
@@ -1807,7 +1824,12 @@ function Write-PDKeepAwakeSummary {
 
 # Runs ScriptBlock in a separate PowerShell instance and waits at most TimeoutSeconds. Returns its
 # output; throws its error, or a TimeoutException. On a timeout the instance is asked to stop and is
-# NOT waited for (a stuck read must never hold up the caller); it ends with the process.
+# NOT waited for: the script's logic and any restore go on at once. A read stuck inside Windows
+# cannot be interrupted, though: its thread keeps running until Windows returns, and the
+# powershell.exe process stays alive until then even after the script has finished (measured: a
+# 120-second native wait kept the process for about 120 seconds). If the restore failed and the
+# task remains, the task's 10-minute run limit applies to that process; once the task is removed
+# there is no known upper bound, which is harmless (the stuck read only reads).
 function Invoke-PDWithTimeout {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
@@ -1842,8 +1864,10 @@ function Get-PDEspProgressRecords {
     $from = ([DateTime]::SpecifyKind($SinceUtc, [DateTimeKind]::Utc)).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
     $steps = @('Category_Started', 'Category_Success', 'Category_Failed', 'Page_Exiting') | ForEach-Object { "Data='CommercialOOBE_ESPProgress_$_'" }
     $xpath = "*[System[Provider[@Name='Microsoft-Windows-Shell-Core'] and EventID=62407 and TimeCreated[@SystemTime>='$from']] and EventData[$($steps -join ' or ')]]"
-    $reader = {
-        param($XPath, $Path, $Max)
+    # The separate instance runs: its parameters, this file's own field mapping
+    # (ConvertTo-PDEspProgressRecord), then the read.
+    $mapper = 'function ConvertTo-PDEspProgressRecord {' + (Get-Command -Name 'ConvertTo-PDEspProgressRecord' -CommandType Function).ScriptBlock.ToString() + '}'
+    $read = {
         $ErrorActionPreference = 'Stop'
         $records = @()
         try {
@@ -1856,31 +1880,54 @@ function Get-PDEspProgressRecords {
             if (-not ([string]$_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')) { throw }
         }
         foreach ($record in $records) {
-            $properties = @($record.Properties)
-            if ($properties.Count -lt 2) { continue }
-            [pscustomobject]@{ RecordId = $record.RecordId; TimeCreated = $record.TimeCreated; Name = [string]$properties[0].Value; Value = [string]$properties[1].Value }
+            $mapped = ConvertTo-PDEspProgressRecord -Record $record
+            if ($null -ne $mapped) { $mapped }
         }
     }
+    $reader = [scriptblock]::Create('param($XPath, $Path, $Max)' + "`r`n" + $mapper + "`r`n" + $read.ToString())
     return @(Invoke-PDWithTimeout -ScriptBlock $reader -ArgumentList @($xpath, $Path, $script:PDEspProgressMax) -TimeoutSeconds $script:PDEspResultTimeoutSeconds)
 }
 
+# One setup screen event (an EventLogRecord: Properties[0] = step name, Properties[1] = JSON text)
+# as { RecordId; TimeCreated; Name; Value }, or $null when it does not have both values.
+function ConvertTo-PDEspProgressRecord {
+    param([AllowNull()][object]$Record)
+    if ($null -eq $Record) { return $null }
+    $properties = @($Record.Properties)
+    if ($properties.Count -lt 2) { return $null }
+    return [pscustomobject]@{ RecordId = $Record.RecordId; TimeCreated = $Record.TimeCreated; Name = [string]$properties[0].Value; Value = [string]$properties[1].Value }
+}
+
 # Pure: the latest account setup outcome in the records (any order; read in record number order).
-# { Result = Succeeded | Failed | InProgress | ExitedAfterFailure | None; FailedRecordId }.
+# { Result = Succeeded | Failed | InProgress | ExitedAfterFailure | None; FailedRecordId; FailedUtc
+# (the latest failure) }.
 function Get-PDEspSetupClassification {
     param([AllowNull()][object[]]$Records)
     $result = 'None'
     $failedId = $null
+    $failedUtc = $null
     $ordered = @(@($Records) | Where-Object { ($null -ne $_) -and ($null -ne (ConvertTo-PDInt64OrNull $_.RecordId)) } | Sort-Object -Property { ConvertTo-PDInt64OrNull $_.RecordId })
     foreach ($record in $ordered) {
         $isAccount = ([string]$record.Value -match '(?i)\bcategory AccountSetupCategory\b')
         switch -CaseSensitive ([string]$record.Name) {
             'CommercialOOBE_ESPProgress_Category_Started' { if ($isAccount) { $result = 'InProgress' } }
             'CommercialOOBE_ESPProgress_Category_Success' { if ($isAccount) { $result = 'Succeeded' } }
-            'CommercialOOBE_ESPProgress_Category_Failed'  { if ($isAccount) { $result = 'Failed'; $failedId = ConvertTo-PDInt64OrNull $record.RecordId } }
+            'CommercialOOBE_ESPProgress_Category_Failed'  { if ($isAccount) { $result = 'Failed'; $failedId = ConvertTo-PDInt64OrNull $record.RecordId; $failedUtc = ConvertTo-PDUtcDate $record.TimeCreated } }
             'CommercialOOBE_ESPProgress_Page_Exiting'     { if ($result -eq 'Failed') { $result = 'ExitedAfterFailure' } }
         }
     }
-    return [pscustomobject]@{ Result = $result; FailedRecordId = $failedId }
+    return [pscustomobject]@{ Result = $result; FailedRecordId = $failedId; FailedUtc = $failedUtc }
+}
+
+# The start of the hold after a failed account setup: the failure time, but never later than now. A
+# failure time in the future (the clock was set back after the failure, or an edited state.json)
+# would otherwise hold until the days limit. { Utc; Capped (more than 2 minutes in the future: the
+# caller logs it and saves the capped time) }. Pure; cannot overflow (no date arithmetic on the
+# failure time).
+function Get-PDHoldStart {
+    param([Parameter(Mandatory = $true)][datetime]$FailedUtc, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+    if ($FailedUtc -le $NowUtc) { return [pscustomobject]@{ Utc = $FailedUtc; Capped = $false } }
+    return [pscustomobject]@{ Utc = $NowUtc; Capped = ($FailedUtc -gt $NowUtc.AddMinutes(2)) }
 }
 
 # The setup screen result for this keep-awake period: events since AppliedUtc minus
@@ -1891,14 +1938,14 @@ function Get-PDEspSetupResult {
     try {
         $records = @(Get-PDEspProgressRecords -SinceUtc ([datetime]$State.AppliedUtc).AddMinutes(-$script:PDEspProgressMarginMinutes) -Path $Path)
         $classification = Get-PDEspSetupClassification -Records $records
-        return [pscustomobject]@{ Result = $classification.Result; FailedRecordId = $classification.FailedRecordId; Error = '' }
+        return [pscustomobject]@{ Result = $classification.Result; FailedRecordId = $classification.FailedRecordId; FailedUtc = $classification.FailedUtc; Error = '' }
     } catch {
         $exception = $_.Exception
         while ($null -ne $exception.InnerException) { $exception = $exception.InnerException }
         if (($exception -is [System.Management.Automation.ActionPreferenceStopException]) -and ($null -ne $exception.ErrorRecord)) { $exception = $exception.ErrorRecord.Exception }
         $errorText = $exception.GetType().Name
         if ($exception -is [System.TimeoutException]) { $errorText = "no result within $($script:PDEspResultTimeoutSeconds) second(s)" }
-        return [pscustomobject]@{ Result = 'Unreadable'; FailedRecordId = $null; Error = $errorText }
+        return [pscustomobject]@{ Result = 'Unreadable'; FailedRecordId = $null; FailedUtc = $null; Error = $errorText }
     }
 }
 
@@ -2033,12 +2080,13 @@ function Invoke-PDEspRestore {
     $now = Get-PDUtcNow
 
     # The decision below reads the plan, the account setup record, the signed-in user and the clock.
-    # Only when the account setup record says finished (and nothing else ends keep-awake) does it also
-    # read the setup screen result, in a separate instance with a time limit
-    # ($script:PDEspResultTimeoutSeconds): a failure or timeout there falls back to restoring. The
-    # logging-only power policy and System log reads run after the decision: while keeping the device
-    # awake, before "Keeping the device awake"; when restoring, only once keep-awake has been removed,
-    # so they can never delay or block a restore.
+    # Only when nothing else has ended keep-awake and the account setup record says finished, or a
+    # recorded setup screen failure is holding keep-awake past a limit, does it also read the setup
+    # screen result, in a separate instance with a time limit ($script:PDEspResultTimeoutSeconds): a
+    # failure or timeout there falls back to restoring. The plan check and the days limit come first
+    # and never read it. The logging-only power policy and System log reads run after the decision:
+    # while keeping the device awake, before "Keeping the device awake"; when restoring, only once
+    # keep-awake has been removed, so they can never delay or block a restore.
     $reason = $null
     if ($Force) { $reason = 'restore requested (-Force)' }
 
@@ -2058,6 +2106,25 @@ function Invoke-PDEspRestore {
     $setupFinished = $false
     if ((-not $state.Forced) -and (-not $reason)) { $setupFinished = Test-PDAccountSetupFinished -FirstSync @(Get-PDFirstSyncInfo) }
 
+    # A setup screen failure recorded by an earlier check holds keep-awake (see below): the hours limit
+    # after the first sign-in does not end it while the hold lasts.
+    $holdHours = [int]$script:PDFailedHoldHours
+    $holdText = "$holdHours hour(s)"
+    if (($holdHours % 24) -eq 0) { $holdText = "$($holdHours / 24) day(s)" }
+    # Only when nothing has ended keep-awake yet (-Force and a changed plan never get here).
+    $failureRecorded = $false
+    if ((-not $state.Forced) -and (-not $reason) -and ($null -ne $state.AccountSetupFailedUtc)) {
+        $failureRecorded = $true
+        $start = Get-PDHoldStart -FailedUtc ([datetime]$state.AccountSetupFailedUtc) -NowUtc $now
+        if ($start.Capped) {
+            Write-Log "The recorded time of the setup screen failure ($(ConvertTo-PDIsoUtc -Date $state.AccountSetupFailedUtc)) is later than now ($(ConvertTo-PDIsoUtc -Date $now)); the clock was probably set back. The hold counts from now: $holdText, until $(ConvertTo-PDIsoUtc -Date $start.Utc.AddHours($holdHours)) at the latest." 'WARNING'
+            $state.AccountSetupFailedUtc = $start.Utc
+            $null = Write-PDEspState -State $state -Quiet
+        }
+    }
+    $hoursReached = $false
+    $holdEnded = $false
+
     $userText = 'no signed-in user'
     if (-not $reason) {
         $userName = Get-PDInteractiveUserName
@@ -2075,20 +2142,40 @@ function Invoke-PDEspRestore {
             $userText = "only the temporary OOBE account is signed in"
         }
         if (($null -ne $state.FirstUserSeenUtc) -and ($now -gt $state.FirstUserSeenUtc.AddHours($state.KeepAwakeHours))) {
-            $reason = "time limit after sign-in reached ($($state.KeepAwakeHours) hour(s))"
+            if ($failureRecorded) { $hoursReached = $true } else { $reason = "time limit after sign-in reached ($($state.KeepAwakeHours) hour(s))" }
         }
     }
 
     if ((-not $reason) -and ($now -gt $state.AppliedUtc.AddDays($state.MaxDays))) {
         $reason = "absolute limit reached ($($state.MaxDays) day(s) since keep-awake was applied)"
     }
+    # The hold time is only looked at when nothing above ended keep-awake.
+    if ((-not $reason) -and $failureRecorded) {
+        $holdEnded = ($now -gt (Get-PDHoldStart -FailedUtc ([datetime]$state.AccountSetupFailedUtc) -NowUtc $now).Utc.AddHours($holdHours))
+    }
 
     # The account setup record says finished. Windows also writes that when account setup FAILED and
-    # the setup screen offers Try again: then keep-awake stays on, so Try again runs with the device
-    # awake (the hours and days limits above and the plan check still end it).
+    # the setup screen offers Try again / Reset: then keep-awake HOLDS, so Try again runs with the
+    # device awake (also hours or a day later, when a technician comes back). The hold ends when
+    # account setup succeeds or the setup screen is left after the failure, $script:PDFailedHoldHours
+    # after the LATEST failure (any new failure event starts it again: Try again failing again, or the
+    # screen showing the same failure again; a failure time later than now counts as now), by the days limit, a
+    # plan change, or -Force / -Remove. While it lasts the hours limit after the first sign-in does not
+    # apply. Without a recorded failure everything is as before.
     $setupText = 'account setup has not finished'
     if ($state.Forced) { $setupText = 'forced mode' }
-    if ((-not $reason) -and $setupFinished) {
+    if ((-not $reason) -and ($setupFinished -or $hoursReached -or $holdEnded)) {
+        # What restores when the setup screen result cannot be used (as before this read existed).
+        $fallbackReason = 'account setup finished'
+        $fallbackText = 'the account setup record says finished'
+        if ($hoursReached) {
+            $fallbackReason = "time limit after sign-in reached ($($state.KeepAwakeHours) hour(s))"
+            $fallbackText = 'the time limit after sign-in is reached'
+        } elseif ($holdEnded) {
+            $fallbackReason = "the hold after a failed account setup ended ($holdText after the failure)"
+            $fallbackText = "the hold after the failure ($holdText) is over"
+        }
+        $held = $false
         $esp = Get-PDEspSetupResult -State $state
         switch ($esp.Result) {
             'Succeeded' {
@@ -2098,24 +2185,47 @@ function Invoke-PDEspRestore {
                 $reason = 'account setup finished (the setup screen was left after a failure)'
             }
             'Failed' {
+                $held = $true
                 $setupText = 'account setup failed on the setup screen (Try again or Reset)'
                 if ([string]$esp.FailedRecordId -ne [string]$state.AccountSetupFailedRecordId) {
-                    Write-Log "Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds, $($state.KeepAwakeHours) hour(s) after the first sign-in, or after $($state.MaxDays) day(s)." 'WARNING'
+                    # Any new failure event starts the hold again: Try again failing again, and also
+                    # the setup screen showing the same failure again (it logs a new event).
+                    $failedUtc = $esp.FailedUtc
+                    if ($null -eq $failedUtc) { $failedUtc = $now }
+                    $start = Get-PDHoldStart -FailedUtc ([datetime]$failedUtc) -NowUtc $now
+                    if ($start.Capped) {
+                        Write-Log "The setup screen failure is logged with a time later than now ($(ConvertTo-PDIsoUtc -Date $failedUtc)); the clock was probably set back. The hold counts from now." 'WARNING'
+                    }
                     $state.AccountSetupFailedRecordId = $esp.FailedRecordId
+                    $state.AccountSetupFailedUtc = $start.Utc
+                    Write-Log "Account setup failed on the setup screen; keep-awake stays on so that Try again runs with the device awake. It ends when account setup succeeds or the setup screen is left, $holdText after the latest failure ($(ConvertTo-PDIsoUtc -Date $start.Utc.AddHours($holdHours)) at the latest; each new failure on the setup screen starts the $holdText again, also when the screen shows the same failure again), $($state.MaxDays) day(s) after keep-awake was applied, or if the power plan is changed. Until then the device does not sleep, on battery either." 'WARNING'
                     $null = Write-PDEspState -State $state -Quiet
                 }
             }
             'InProgress' {
+                $held = ($null -ne $state.AccountSetupFailedUtc)
                 $setupText = 'account setup is running again on the setup screen (Try again)'
             }
             'None' {
-                Write-Log "The setup screen result was not found in the Shell-Core log; restoring because the account setup record says finished."
-                $reason = 'account setup finished'
+                Write-Log "The setup screen result was not found in the Shell-Core log; restoring because $fallbackText."
+                $reason = $fallbackReason
             }
             default {
-                Write-Log "The setup screen result could not be read ($($esp.Error)); restoring because the account setup record says finished." 'WARNING'
-                $reason = 'account setup finished'
+                Write-Log "The setup screen result could not be read ($($esp.Error)); restoring because $fallbackText." 'WARNING'
+                $reason = $fallbackReason
             }
+        }
+        if ($held -and ($null -ne $state.AccountSetupFailedUtc)) {
+            $holdEnd = (Get-PDHoldStart -FailedUtc ([datetime]$state.AccountSetupFailedUtc) -NowUtc $now).Utc.AddHours($holdHours)
+            if ($now -gt $holdEnd) {
+                $reason = "the hold after a failed account setup ended ($holdText after the failure)"
+            } else {
+                $setupText += "; held until $(ConvertTo-PDIsoUtc -Date $holdEnd) at the latest"
+            }
+        } elseif ((-not $reason) -and $hoursReached) {
+            # Running again without a recorded failure cannot happen here ($hoursReached needs one);
+            # kept as a guard: the hours limit applies.
+            $reason = "time limit after sign-in reached ($($state.KeepAwakeHours) hour(s))"
         }
     }
 
@@ -2181,8 +2291,8 @@ function Get-PDRestoreFunctionNames {
         'Get-PDPowerPolicyResult', 'Get-PDPowerPolicySourceText', 'Format-PDPowerPolicyFinding',
         'Write-PDPowerPolicyReport', 'Format-PDPowerPolicyChange', 'ConvertTo-PDPowerEvent',
         'Get-PDSystemLogRecordRange', 'Get-PDPowerEventsAfter', 'Invoke-PDSleepCheck', 'Invoke-PDEspDiagnostics',
-        'Write-PDKeepAwakeSummary', 'Invoke-PDWithTimeout', 'Get-PDEspProgressRecords', 'Get-PDEspSetupClassification',
-        'Get-PDEspSetupResult'
+        'Write-PDKeepAwakeSummary', 'Invoke-PDWithTimeout', 'Get-PDEspProgressRecords', 'ConvertTo-PDEspProgressRecord', 'Get-PDEspSetupClassification',
+        'Get-PDEspSetupResult', 'Get-PDHoldStart'
     )
 }
 
