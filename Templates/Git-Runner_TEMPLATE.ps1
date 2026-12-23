@@ -68,6 +68,12 @@
     This parameter is automatically decoded into a parameter string for the target script.
     How do you use this parameter? The Generate_Custom-Script_FromTemplate.ps1 will do it for you automatically! See that script for further instuctions.
 
+.PARAMETER RequireOrgKeys
+    Optional. 'Printers' or 'Applications'. Before Git is installed or the repo is cloned, checks that the organization
+    registry values that kind of install needs are present (HKLM\SOFTWARE\PowerDeploy, 64-bit view). If any is missing,
+    exits 1618 so Intune retries the install. Only value names are logged, never the values.
+    Empty (default) = no check. Any other value exits 1.
+
 .EXAMPLE
     .\Git-Runner_TEMPLATE.ps1 -RepoNickName "Win-PowerDeploy" -RepoURL "https://github.com/Santa-Cruz-COE/PowerDeploy.git" -ScriptPath "Uninstallers\General_Uninstaller.ps1" -WorkingDirectory "C:\ProgramData\PowerDeploy" -ScriptParams '-AppName "7-zip" -UninstallType "All" -WorkingDirectory "C:\ProgramData\PowerDeploy"'
     
@@ -113,6 +119,9 @@ param(
     [Parameter(Mandatory=$false)]
     [string]$ScriptParamsBase64, # Base64 encoded params for better Intune compatibility,
     
+    [Parameter(Mandatory=$false)]
+    [string]$RequireOrgKeys='', # Optional: 'Printers' or 'Applications'. Exit 1618 (Intune retry) if the org registry values that install needs are missing. Empty = no check.
+
     [Parameter(ValueFromRemainingArguments=$true)]
     $ScriptParams # Params to pass to the target script. Example for General_Uninstaller.ps1: -ScriptParams '-AppName "7-zip" -UninstallType "All" -WorkingDirectory "C:\ProgramData\COMPANY_NAME\Logs"'
 
@@ -193,6 +202,25 @@ $SecurityManagerScriptPath = "$WorkingDirectory\$RepoNickName\Other_Tools\Securi
 
 # Registry change script path
 $RegistryChangeScriptPath = "$WorkingDirectory\$RepoNickName\Configurators\Configure-Registry.ps1"
+
+# Git for Windows install (CheckAndInstall-Git). Every step that runs while the install mutex is held has a
+# wall-clock limit, so one stuck run cannot hold the mutex for long. Any "Git cannot be installed right now"
+# outcome (mutex wait, latest-release lookup, download, installer still running) exits 1618 so Intune retries
+# the install. The latest release is always looked up at run time; no Git version is built in.
+$GitInstallMutexName = "Global\PowerDeploy_GitInstall"
+$GitInstallMutexWaitSec = 300      # Wait for another run's Git install before giving up (exit 1618)
+$GitReleaseLookupTimeoutSec = 30   # Lookup of the latest release tag (whole request)
+$GitLatestTagUrl = "https://gitforwindows.org/latest-tag.txt"   # Plain text: vX.Y.Z.windows.N
+$GitReleaseDownloadBaseUrl = "https://github.com/git-for-windows/git/releases/download"   # + /<tag>/<installer file>
+$GitDownloadTimeoutSec = 300       # Whole installer download (connect, headers and body)
+$GitInstallerTimeoutSec = 600      # Git installer run; after this it is left running and the run exits 1618
+
+# Git commands (Invoke-PDGit). Each git run has a wall-clock limit so a stalled network transfer or a
+# credential prompt cannot hold up the Intune install queue. A git command that fails or times out ends
+# the run with exit 1, as before; the local repo copy is never run without a successful update.
+$GitNetworkTimeoutSec = 300        # git pull / git fetch: network transfer of new commits
+$GitCloneTimeoutSec = 600          # git clone: first download of the whole repo, larger than a pull
+$GitLocalTimeoutSec = 120          # Local-only commands (stash, switch, reset, config, remote, init, branch)
 
 # Ensure RepoUrl starts with https://
 $RepoUrl = if ($RepoUrl -notlike "https://*") { "https://$RepoUrl" } else { $RepoUrl }
@@ -353,6 +381,251 @@ function Test-PathSyntaxValidity {
 
 }
 
+function Get-PDRunningGitInstaller {
+    # Returns every running Git installer process on the device, from any path: any deploy mode's working
+    # directory, since the install mutex is device-wide. git-installer.exe is the file Git-Runner downloads;
+    # git-installer.tmp is the child process its Inno Setup installer starts (.NET drops only ".exe" from
+    # process names, so the child is reported as "git-installer.tmp").
+    param([string[]]$ProcessName = @('git-installer', 'git-installer.tmp'))
+
+    return @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+}
+
+function Invoke-PDHttpGet {
+    # GET $Url and return the response body as a byte array, with a hard wall-clock limit on the whole
+    # transfer. In Windows PowerShell 5.1, Invoke-WebRequest/Invoke-RestMethod -TimeoutSec do not bound the
+    # whole body read (a chunked body that trickles or stalls ran far past the limit when tested), so
+    # HttpClient is used: its Timeout covers the
+    # full body read (default ResponseContentRead behavior). A generic User-Agent is always sent (some
+    # servers reject requests without one). Throws on any failure, non-success HTTP status, or timeout.
+    param(
+        [string]$Url,
+        [int]$TimeoutSec
+    )
+
+    Add-Type -AssemblyName System.Net.Http
+    $client = New-Object System.Net.Http.HttpClient
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('PowerDeploy-GitRunner')
+        $response = $client.GetAsync($Url).GetAwaiter().GetResult()
+        try {
+            if (-not $response.IsSuccessStatusCode) {
+                throw "HTTP $([int]$response.StatusCode) $($response.ReasonPhrase)"
+            }
+            $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        } finally {
+            $response.Dispose()
+        }
+    } finally {
+        $client.Dispose()
+    }
+    return ,$bytes
+}
+
+function Get-PDLatestGitInstaller {
+    # Reads the latest Git for Windows release tag (plain text, "vX.Y.Z.windows.N") from $TagUrl within
+    # $TimeoutSec for the whole request, and builds the 64-bit installer URL from it:
+    #   vX.Y.Z.windows.1 -> <DownloadBaseUrl>/vX.Y.Z.windows.1/Git-X.Y.Z-64-bit.exe
+    #   vX.Y.Z.windows.N -> <DownloadBaseUrl>/vX.Y.Z.windows.N/Git-X.Y.Z.N-64-bit.exe (N other than 1)
+    # The tag goes into a URL, so it must match the pattern exactly: case-sensitive, ASCII digits only ([0-9];
+    # .NET's \d would also accept other scripts' digits), nothing else.
+    # Returns Tag and Url. Throws on any failure, timeout, or text that is not a release tag.
+    param(
+        [string]$TagUrl,
+        [string]$DownloadBaseUrl,
+        [int]$TimeoutSec
+    )
+
+    $bytes = Invoke-PDHttpGet -Url $TagUrl -TimeoutSec $TimeoutSec
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF).Trim()
+    $tagMatch = [regex]::Match($text, '^v([0-9]+)\.([0-9]+)\.([0-9]+)\.windows\.([0-9]+)\z')
+    if (-not $tagMatch.Success) {
+        $shown = $text
+        if ($shown.Length -gt 40) { $shown = $shown.Substring(0, 40) + '...' }
+        $shown = $shown -replace '[^A-Za-z0-9 ._-]', '?'
+        throw "The latest-tag text is not a Git for Windows release tag: '$shown'"
+    }
+
+    $version = '{0}.{1}.{2}' -f $tagMatch.Groups[1].Value, $tagMatch.Groups[2].Value, $tagMatch.Groups[3].Value
+    $build = $tagMatch.Groups[4].Value
+    if ($build -eq '1') { $fileName = "Git-$version-64-bit.exe" } else { $fileName = "Git-$version.$build-64-bit.exe" }
+
+    return [pscustomobject]@{
+        Tag = $text
+        Url = "$($DownloadBaseUrl.TrimEnd('/'))/$text/$fileName"
+    }
+}
+
+function Save-PDGitInstaller {
+    # Downloads $Url to $OutFile within $TimeoutSec for the whole transfer (see Invoke-PDHttpGet).
+    # The file is written only after the full body has arrived. Throws on any failure or timeout.
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [int]$TimeoutSec
+    )
+
+    $bytes = Invoke-PDHttpGet -Url $Url -TimeoutSec $TimeoutSec
+    [System.IO.File]::WriteAllBytes($OutFile, $bytes)
+}
+
+function Invoke-PDGit {
+    # Runs git with $Arguments and a wall-clock limit of $TimeoutSec (Stopwatch based, not the system clock).
+    # Returns the output lines: all of stdout, then all of stderr (not interleaved). Sets $global:LASTEXITCODE
+    # to git's exit code, or to 1 when git could not be started or did not finish in time.
+    # Sets $script:PDGitFailureNote to a short reason (" Timed out after N seconds." etc.), or '' otherwise,
+    # for the caller's failure line.
+    #  - git is the one PowerShell finds on PATH (the same one a plain "git" call runs; CheckAndInstall-Git
+    #    refreshes PATH first). $GitPath is for tests only.
+    #  - Runs in $WorkingDirectory, default: the current PowerShell location (Push-Location does not change
+    #    the process working directory, so it is passed explicitly).
+    #  - GIT_TERMINAL_PROMPT=0 and GCM_INTERACTIVE=never, and stdin is closed, so a credential prompt fails
+    #    instead of waiting.
+    #  - stdout and stderr are read asynchronously, so a large output cannot fill a pipe and block git.
+    #  - On timeout the whole process tree is stopped (taskkill /T /F: git starts child processes such as
+    #    git-remote-https, which Process.Kill() in .NET Framework leaves running). Then, if
+    #    <RepoPath>\.git\index.lock was written after this git started, it is removed: a lock left by the
+    #    stopped git would make every later run fail. An older lock is left alone.
+    param(
+        # AllowEmptyString: an empty argument (e.g. an empty branch name) must reach git and fail there with a
+        # non-zero exit. Without it, binding throws, git never runs, and LASTEXITCODE keeps the previous call's 0.
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][int]$TimeoutSec,
+        [string]$WorkingDirectory,
+        [string]$RepoPath,
+        [string]$GitPath
+    )
+
+    $script:PDGitFailureNote = ''
+    $gitName = "git $($Arguments[0])"   # Only the subcommand is logged here; the full arguments can hold a token.
+
+    if ([string]::IsNullOrEmpty($WorkingDirectory)) { $WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath }
+    if ([string]::IsNullOrEmpty($RepoPath)) { $RepoPath = $WorkingDirectory }
+    if ([string]::IsNullOrEmpty($GitPath)) {
+        $gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $gitCommand) {
+            Write-Log "$gitName could not be started: git was not found on PATH." "ERROR"
+            $script:PDGitFailureNote = ' git was not found on PATH.'
+            $global:LASTEXITCODE = 1
+            return
+        }
+        $GitPath = $gitCommand.Source
+    }
+
+    # Windows command-line quoting (the rules git's C runtime uses to split arguments)
+    $quotedArguments = foreach ($argument in $Arguments) {
+        if ($argument -eq '') { '""' }
+        elseif ($argument -notmatch '[\s"]') { $argument }
+        else { '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitPath
+    $startInfo.Arguments = $quotedArguments -join ' '
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $startInfo.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $startedAtUtc = [DateTime]::UtcNow
+    try {
+        [void]$process.Start()
+    } catch {
+        Write-Log "$gitName could not be started ($GitPath): $($_.Exception.Message)" "ERROR"
+        $script:PDGitFailureNote = ' git could not be started.'
+        $process.Dispose()
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    try {
+        $process.StandardInput.Close()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $exited = $false
+        while (-not $exited) {
+            $remainingMs = ($TimeoutSec * 1000) - [long]$stopwatch.ElapsedMilliseconds
+            if ($remainingMs -le 0) { break }
+            $exited = $process.WaitForExit([int][Math]::Min($remainingMs, 500))
+        }
+
+        if (-not $exited) {
+            Write-Log "$gitName did not finish within $TimeoutSec seconds. Stopping it (process ID: $($process.Id)) and its child processes." "ERROR"
+            $script:PDGitFailureNote = " Timed out after $TimeoutSec seconds."
+
+            # taskkill output is not needed; it is bounded so this step cannot hang either.
+            $killInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $killInfo.FileName = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            $killInfo.Arguments = "/T /F /PID $($process.Id)"
+            $killInfo.UseShellExecute = $false
+            $killInfo.CreateNoWindow = $true
+            try {
+                $killer = [System.Diagnostics.Process]::Start($killInfo)
+                [void]$killer.WaitForExit(30000)
+                $killer.Dispose()
+            } catch {
+                Write-Log "taskkill could not be run: $($_.Exception.Message)" "WARNING"
+            }
+            if (-not $process.WaitForExit(10000)) {
+                try { $process.Kill() } catch { }
+                if (-not $process.WaitForExit(10000)) { Write-Log "$gitName (process ID: $($process.Id)) is still running after being stopped." "WARNING" }
+            }
+
+            $indexLock = Join-Path $RepoPath '.git\index.lock'
+            $lockItem = Get-Item -LiteralPath $indexLock -Force -ErrorAction SilentlyContinue
+            if ($lockItem) {
+                if ($lockItem.LastWriteTimeUtc -ge $startedAtUtc) {
+                    try {
+                        Remove-Item -LiteralPath $indexLock -Force -ErrorAction Stop
+                        Write-Log "Removed $indexLock, left by the stopped $gitName." "WARNING"
+                    } catch {
+                        Write-Log "Could not remove $indexLock, left by the stopped ${gitName}: $($_.Exception.Message)" "ERROR"
+                    }
+                } else {
+                    Write-Log "$indexLock is older than this run's $gitName and was left in place." "WARNING"
+                }
+            }
+        }
+
+        # The streams close when git and every child holding them have exited. A child left running
+        # (should not happen after taskkill) could keep them open, so this wait is bounded too.
+        $output = @()
+        try {
+            if ([System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 10000)) {
+                foreach ($text in @($stdoutTask.Result, $stderrTask.Result)) {
+                    if (-not [string]::IsNullOrEmpty($text)) { $output += @($text -split '\r?\n' | Where-Object { $_ -ne '' }) }
+                }
+            } else {
+                Write-Log "The output of $gitName could not be read: its output streams were still open 10 seconds after it ended." "WARNING"
+            }
+        } catch {
+            Write-Log "The output of $gitName could not be read: $($_.Exception.Message)" "WARNING"
+        }
+
+        if ($exited) {
+            $exitCode = $process.ExitCode
+        } else {
+            $exitCode = 1
+        }
+    } finally {
+        $process.Dispose()
+    }
+
+    $global:LASTEXITCODE = $exitCode
+    return $output
+}
+
 function CheckAndInstall-Git {
 
     # Refresh PATH from the registry before checking — this process may have started before a
@@ -363,16 +636,17 @@ function CheckAndInstall-Git {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Log "Git not found. Acquiring mutex lock for installation..." "WARNING"
 
-        $mutexName = "Global\PowerDeploy_GitInstall"
+        $mutexName = $GitInstallMutexName
         $mutex = $null
         $hasHandle = $false
 
+        # Every "exit" below still runs the finally block, which releases (only if held) and disposes the mutex.
         try {
             $mutex = New-Object System.Threading.Mutex($false, $mutexName)
 
-            Write-Log "Waiting for mutex lock (timeout: 300s)..."
+            Write-Log "Waiting for mutex lock (timeout: $($GitInstallMutexWaitSec)s)..."
             try {
-                $hasHandle = $mutex.WaitOne(300000)
+                $hasHandle = $mutex.WaitOne($GitInstallMutexWaitSec * 1000)
             }
             catch [System.Threading.AbandonedMutexException] {
                 $hasHandle = $true
@@ -380,7 +654,9 @@ function CheckAndInstall-Git {
             }
 
             if (-not $hasHandle) {
-                throw "Timed out waiting for another Git installation to complete."
+                Write-Log "Timed out after $($GitInstallMutexWaitSec)s waiting for another Git installation to finish." "WARNING"
+                Write-Log "SCRIPT: $ThisFileName | END | Git is not available yet. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
             }
 
             Write-Log "Mutex acquired. Checking Git again..."
@@ -394,10 +670,25 @@ function CheckAndInstall-Git {
                 return
             }
 
-            # Get latest release info from GitHub API
-            $latestRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/git-for-windows/git/releases/latest"
-            $asset = $latestRelease.assets | Where-Object { $_.name -like "*64-bit.exe" } | Select-Object -First 1
-            $downloadUrl = $asset.browser_download_url
+            # Get the latest release tag and build the installer URL. If that fails, exit 1618 so Intune retries.
+            # A wrong installer URL shows up as a failed download below, which also exits 1618.
+            $releaseTag = $null
+            $downloadUrl = $null
+            try {
+                $latestInstaller = Get-PDLatestGitInstaller -TagUrl $GitLatestTagUrl -DownloadBaseUrl $GitReleaseDownloadBaseUrl -TimeoutSec $GitReleaseLookupTimeoutSec
+                $downloadUrl = $latestInstaller.Url
+                $releaseTag = $latestInstaller.Tag
+            } catch {
+                $lookupError = $_.Exception
+                while ($lookupError.InnerException) { $lookupError = $lookupError.InnerException }
+                Write-Log "Could not get the latest Git for Windows release tag from $GitLatestTagUrl (time limit: $($GitReleaseLookupTimeoutSec)s) ($($lookupError.GetType().FullName): $($lookupError.Message))" "WARNING"
+            }
+
+            if (-not $downloadUrl) {
+                Write-Log "SCRIPT: $ThisFileName | END | The latest Git release tag is not available right now. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
+            }
+
             $installerPath = "$WorkingDirectory\TEMP\git-installer.exe"
 
             if (!(Test-Path "$WorkingDirectory\TEMP")) {
@@ -405,11 +696,49 @@ function CheckAndInstall-Git {
                 New-Item -Path "$WorkingDirectory\TEMP" -ItemType "Directory" -Force
             }
 
-            Write-Log "Downloading latest Git version: $($latestRelease.tag_name)"
-            Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -UseBasicParsing
+            # An installer left running by an earlier run (one that hit the installer time limit, in any deploy
+            # mode) is still working. Do not overwrite its file or start a second one; it is never stopped here.
+            $runningInstallers = @(Get-PDRunningGitInstaller)
+            if ($runningInstallers.Count -gt 0) {
+                Write-Log "A Git installer from an earlier attempt is still running (process ID: $(($runningInstallers | ForEach-Object { $_.Id }) -join ', ')). It is left running." "WARNING"
+                Write-Log "SCRIPT: $ThisFileName | END | Git installation not finished yet. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
+            }
 
-            Write-Log "Installing Git..."
-            Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/NORESTART" -Wait
+            Write-Log "Downloading Git $releaseTag from: $downloadUrl (time limit: $($GitDownloadTimeoutSec)s)"
+            try {
+                Save-PDGitInstaller -Url $downloadUrl -OutFile $installerPath -TimeoutSec $GitDownloadTimeoutSec
+            } catch {
+                $downloadError = $_.Exception
+                while ($downloadError.InnerException) { $downloadError = $downloadError.InnerException }
+                Write-Log "Git installer download failed or did not finish within $($GitDownloadTimeoutSec)s ($($downloadError.GetType().FullName): $($downloadError.Message))" "WARNING"
+                try {
+                    if (Test-Path -LiteralPath $installerPath) { Remove-Item -LiteralPath $installerPath -Force -ErrorAction Stop }
+                } catch {
+                    Write-Log "Could not remove the partial installer file at: $installerPath" "WARNING"
+                }
+                Write-Log "SCRIPT: $ThisFileName | END | Git could not be downloaded right now. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
+            }
+
+            Write-Log "Installing Git (time limit: $($GitInstallerTimeoutSec)s)..."
+            $installerProcess = Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/NORESTART" -PassThru -ErrorAction Stop
+            $null = $installerProcess.Handle # Windows PowerShell 5.1: holding the handle keeps ExitCode readable after the process ends
+
+            if (-not $installerProcess.WaitForExit($GitInstallerTimeoutSec * 1000)) {
+                # Deliberately not stopped: stopping the Git installer mid-install can leave a half-installed Git.
+                # The installer file is kept because the running installer uses it.
+                Write-Log "The Git installer (process ID: $($installerProcess.Id)) is still running after $($GitInstallerTimeoutSec)s. It is left running so it can finish; stopping it mid-install can leave a half-installed Git." "WARNING"
+                Write-Log "SCRIPT: $ThisFileName | END | Git installation not finished yet. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
+            }
+
+            $installerExitCode = $installerProcess.ExitCode
+            if ($installerExitCode -eq 0) {
+                Write-Log "Git installer exited with code: $installerExitCode"
+            } else {
+                Write-Log "Git installer exited with code: $installerExitCode" "WARNING"
+            }
 
             Write-Log "Attempting to do cleanup..."
             if (Test-Path $installerPath) {
@@ -450,8 +779,19 @@ function CheckAndInstall-Git {
         }
     } else {
         Write-Log "Git is already installed."
+
+        # An installer kept by an earlier run that hit the installer time limit, and has since finished.
+        $leftoverInstallerPath = "$WorkingDirectory\TEMP\git-installer.exe"
+        if ((Test-Path -LiteralPath $leftoverInstallerPath) -and (@(Get-PDRunningGitInstaller).Count -eq 0)) {
+            try {
+                Remove-Item -LiteralPath $leftoverInstallerPath -Force -ErrorAction Stop
+                Write-Log "Removed leftover git installer file at: $leftoverInstallerPath"
+            } catch {
+                Write-Log "Could not remove leftover git installer file at: $leftoverInstallerPath"
+            }
+        }
     }
-    
+
 }
 
 Function Set-GitSafeDirectory {
@@ -459,7 +799,7 @@ Function Set-GitSafeDirectory {
     Write-Log "Configuring Git safe directory for: $LocalRepoPath"
     try {
         # Check if the directory is already in safe.directory list
-        $safeDirectories = git config --global --get-all safe.directory 2>&1
+        $safeDirectories = Invoke-PDGit -Arguments @('config', '--global', '--get-all', 'safe.directory') -TimeoutSec $GitLocalTimeoutSec
         ForEach ($line in $safeDirectories) { Write-Log "GIT: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
         $normalizedRepoPath = $LocalRepoPath -replace '\\', '/'
 
@@ -467,9 +807,7 @@ Function Set-GitSafeDirectory {
         if ($safeDirectories -notcontains $LocalRepoPath -and $safeDirectories -notcontains $normalizedRepoPath) {
             Write-Log "Adding $LocalRepoPath to Git safe directories..."
 
-            #git config --global --add safe.directory $normalizedRepoPath
-
-            $GitOutput = git config --global --add safe.directory $normalizedRepoPath 2>&1
+            $GitOutput = Invoke-PDGit -Arguments @('config', '--global', '--add', 'safe.directory', $normalizedRepoPath) -TimeoutSec $GitLocalTimeoutSec
             ForEach ($line in $GitOutput) { Write-Log "GIT: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
 
 
@@ -540,6 +878,8 @@ Write-Log "+++++ Git Runner +++++"
 Write-Log "RepoNickName: $RepoNickName"
 Write-Log "RepoUrl: $RepoUrl"
 Write-Log "RepoToken: $RepoToken"
+# An empty branch means main (Generate_Install-Command accepts "main (or empty)"; stamped scripts can carry '').
+if ([string]::IsNullOrWhiteSpace($RepoBranch)) { $RepoBranch = "main" }
 Write-Log "RepoBranch: $RepoBranch"
 Write-Log "ScriptPath: $ScriptPath"
 Write-Log "WorkingDirectory: $WorkingDirectory"
@@ -549,8 +889,76 @@ Write-Log "InitOnly: $InitOnly"
 Write-Log "installGitOnly: $installGitOnly"
 Write-Log "StashChanges: $StashChanges"
 Write-Log "ScriptParams: $ScriptParams"
+Write-Log "RequireOrgKeys: $RequireOrgKeys"
 
 Write-Log "++++++++++++++++++++++"
+
+##
+# Organization registry values pre-check (before Git install/clone, so a device without them stops in under a second)
+# Empty $RequireOrgKeys = no check. Generated custom scripts have the param() block stripped and always get
+# $RequireOrgKeys injected, so a leftover session/global variable can never turn this on.
+# Only value names and present/missing are logged, never the values (the log folder may not be ACL-locked yet).
+if ($RequireOrgKeys) {
+
+    Write-Log "Checking organization registry values required for: $RequireOrgKeys"
+
+    # Explicitly reset: never append to a leftover variable via dynamic scoping
+    $RequiredOrgValues = @()
+    $MissingOrgValues = @()
+
+    switch ($RequireOrgKeys) {
+        'Printers'     { $RequiredOrgValues = @('General\StorageAccountName', 'Printers\PrinterContainerSASkey', 'Printers\PrinterDataJSONpath') }
+        'Applications' { $RequiredOrgValues = @('General\StorageAccountName', 'Applications\ApplicationContainerSASkey', 'Applications\ApplicationDataJSONpath') }
+        default {
+            Write-Log "++++++++++++++++++++++"
+            Write-Log "SCRIPT: $ThisFileName | END | Unknown RequireOrgKeys value: '$RequireOrgKeys'. Expected 'Printers' or 'Applications' (or empty for no check)." "ERROR"
+            Exit 1
+        }
+    }
+
+    # Read-only, explicit 64-bit view (matches Configure-Registry.ps1). Never creates the key.
+    $OrgBaseKey = $null
+    try {
+        $OrgBaseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+
+        foreach ($OrgValue in $RequiredOrgValues) {
+
+            $OrgSubKeyName = 'SOFTWARE\PowerDeploy\' + ($OrgValue -split '\\')[0]
+            $OrgValueName = ($OrgValue -split '\\')[1]
+            $OrgValueData = $null
+            $OrgSubKey = $null
+
+            try {
+                $OrgSubKey = $OrgBaseKey.OpenSubKey($OrgSubKeyName, $false)
+                if ($OrgSubKey) { $OrgValueData = $OrgSubKey.GetValue($OrgValueName, $null) }
+            } catch {
+                Write-Log "   $OrgValue : could not be read ($($_.Exception.GetType().Name))" "WARNING"
+                $OrgValueData = $null
+            } finally {
+                if ($OrgSubKey) { $OrgSubKey.Close() }
+            }
+
+            if ([string]::IsNullOrWhiteSpace([string]$OrgValueData)) {
+                $MissingOrgValues += $OrgValue
+                Write-Log "   $OrgValue : missing" "WARNING"
+            } else {
+                Write-Log "   $OrgValue : present"
+            }
+        }
+    } finally {
+        if ($OrgBaseKey) { $OrgBaseKey.Close() }
+    }
+
+    if ($MissingOrgValues.Count -gt 0) {
+        Write-Log "Missing organization registry values (HKLM\SOFTWARE\PowerDeploy): $($MissingOrgValues -join ', ')" "WARNING"
+        Write-Log "++++++++++++++++++++++"
+        Write-Log "SCRIPT: $ThisFileName | END | Organization registry values not present yet. Exiting with 1618 so Intune retries this install." "WARNING"
+        Exit 1618
+    }
+
+    Write-Log "All required organization registry values are present." "SUCCESS"
+
+}
 
 ##
 # Check if git is installed
@@ -570,7 +978,7 @@ Set-GitSafeDirectory
 $DoClone = $False
 Write-Log "Now checking if local repo exists..."
 # Clone or update repository
-if(Test-Path $LocalRepoPath){
+if(Test-Path -LiteralPath $LocalRepoPath){
 
     Write-Log "Local repository exists."
     Push-Location $LocalRepoPath
@@ -580,30 +988,37 @@ if(Test-Path $LocalRepoPath){
 
         Write-Log "No .git folder. Attempting to add." "WARNING"
 
+        # A repair that fails part-way must not leave a half-made .git behind: later runs would see .git, skip
+        # this repair, and fail at git stash on every run. Remove it so the next run repairs again.
+        function Remove-PDIncompleteRepairGitDir {
+            Write-Log "Removing the incomplete .git folder so the next run repairs it again." "WARNING"
+            Remove-Item -LiteralPath (Join-Path $LocalRepoPath '.git') -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
 
         # foreach ($line in $gitOutput) {
         #     Write-Log "GIT: $line"
         # }
 
         Write-Log "RUNNING GIT: git init -b main"
-        $gitOutput = git init -b main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('init', '-b', 'main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git init.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git remote add origin $RepoUrl"
-        $gitOutput = git remote add origin $RepoUrl 2>&1 
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('remote', 'add', 'origin', $RepoUrl) -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git remote add.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git fetch origin"
-        $gitOutput = git fetch origin 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('fetch', 'origin') -TimeoutSec $GitNetworkTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git fetch.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git reset --hard origin/main"
-        $gitOutput = git reset --hard origin/main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
-        
+        $gitOutput = Invoke-PDGit -Arguments @('reset', '--hard', 'origin/main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git reset --hard origin/main.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
+
         Write-Log "RUNNING GIT: git branch --set-upstream-to=origin/main main"
-        $gitOutput = git branch --set-upstream-to=origin/main main 2>&1
-        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed" "ERROR"; Exit 1 }
+        $gitOutput = Invoke-PDGit -Arguments @('branch', '--set-upstream-to=origin/main', 'main') -TimeoutSec $GitLocalTimeoutSec
+        ForEach ($line in $gitOutput) { Write-Log "GIT: $line" } ; if ($LASTEXITCODE -ne 0) {Write-Log "++++++++++++++++++++++"; Write-Log "SCRIPT: $ThisFileName | END | Failed at: git branch --set-upstream-to.$script:PDGitFailureNote" "ERROR"; Remove-PDIncompleteRepairGitDir; Exit 1 }
     
        
         if (Test-Path "$LocalRepoPath\.git"){
@@ -632,14 +1047,14 @@ if(Test-Path $LocalRepoPath){
 
             Write-Log "Stashing any local changes before pulling latest commit..."
 
-            $gitOutput = git stash 2>&1 # Just in case there are local changes from a local admin or something
+            $gitOutput = Invoke-PDGit -Arguments @('stash') -TimeoutSec $GitLocalTimeoutSec # Just in case there are local changes from a local admin or something
             foreach ($line in $gitOutput) {
                 Write-Log "GIT: $line"
             }
 
             if ($LASTEXITCODE -ne 0) {
                 Write-Log "++++++++++++++++++++++"
-                Write-Log "SCRIPT: $ThisFileName | END | Failed at: git stashed." "ERROR"
+                Write-Log "SCRIPT: $ThisFileName | END | Failed at: git stashed.$script:PDGitFailureNote" "ERROR"
                 Exit 1            
             } else {
                 Write-Log "Successfully ran git stash" "SUCCESS"
@@ -647,14 +1062,14 @@ if(Test-Path $LocalRepoPath){
 
         }
 
-        $gitOutput = git pull 2>&1 # TODO: Need to add timeout and backup plan! Sometimes it gets frozen here. Maybe add functionality to just do a manual download.
+        $gitOutput = Invoke-PDGit -Arguments @('pull') -TimeoutSec $GitNetworkTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: git pull." "ERROR"
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: git pull.$script:PDGitFailureNote" "ERROR"
             Exit 1            
         } else {
             Write-Log "Successfully pulled latest changes" "SUCCESS"
@@ -670,13 +1085,25 @@ if(Test-Path $LocalRepoPath){
 if ($DoClone -eq $true){
 
     Write-Log "No local repo yet. Cloning repository..."
-    $gitOutput = git clone $RepoUrl $LocalRepoPath 2>&1
+    $gitOutput = Invoke-PDGit -Arguments @('clone', $RepoUrl, $LocalRepoPath) -TimeoutSec $GitCloneTimeoutSec -RepoPath $LocalRepoPath
     foreach ($line in $gitOutput) {
         Write-Log "GIT: $line"
     }
-    
+
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "SCRIPT: $ThisFileName | END | Failed to clone repository" "ERROR"
+        $cloneFailureNote = $script:PDGitFailureNote
+        # A clone that was stopped cannot clean up after itself. Its partial folder (this run created it: the
+        # clone path runs only when the folder did not exist) would send every later run down the update
+        # path against an incomplete repo, so it is removed and the next run clones again.
+        if (Test-Path -LiteralPath $LocalRepoPath) {
+            try {
+                Remove-Item -LiteralPath $LocalRepoPath -Recurse -Force -ErrorAction Stop
+                Write-Log "Removed the incomplete clone at: $LocalRepoPath" "WARNING"
+            } catch {
+                Write-Log "Could not remove the incomplete clone at: $LocalRepoPath ($($_.Exception.Message))" "ERROR"
+            }
+        }
+        Write-Log "SCRIPT: $ThisFileName | END | Failed to clone repository.$cloneFailureNote" "ERROR"
         exit 1
     } else {
         Write-Log "Successfully cloned repository" "SUCCESS"
@@ -695,38 +1122,38 @@ if ($RepoBranch -ne "main") {
         # $gitOutput = git checkout $RepoBranch 2>&1
 
         Write-Log "RUNNING GIT: git switch $RepoBranch"
-        $gitOutput = git switch $RepoBranch 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('switch', $RepoBranch) -TimeoutSec $GitLocalTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git switch $RepoBranch"" $RepoBranch." "ERROR"
-            Exit 1            
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git switch $RepoBranch"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
+            Exit 1
         }
 
         Write-Log "RUNNING GIT: git reset --hard HEAD"
-        $gitOutput = git reset --hard HEAD 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('reset', '--hard', 'HEAD') -TimeoutSec $GitLocalTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git reset --hard HEAD"" $RepoBranch." "ERROR"
-            Exit 1            
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git reset --hard HEAD"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
+            Exit 1
         }
 
         Write-Log "RUNNING GIT: git pull"
-        $gitOutput = git pull 2>&1
+        $gitOutput = Invoke-PDGit -Arguments @('pull') -TimeoutSec $GitNetworkTimeoutSec
         foreach ($line in $gitOutput) {
             Write-Log "GIT: $line"
         }
-        
+
         if ($LASTEXITCODE -ne 0) {
             Write-Log "++++++++++++++++++++++"
-            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git pull"" $RepoBranch." "ERROR"
+            Write-Log "SCRIPT: $ThisFileName | END | Failed at: ""git pull"" $RepoBranch.$script:PDGitFailureNote" "ERROR"
             Exit 1            
         } else {
             Write-Log "Successfully switched to branch: $RepoBranch" "SUCCESS"

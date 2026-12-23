@@ -24,6 +24,18 @@ $LogRoot = "$WorkingDirectory\Logs\Installer_Logs"
 $LogPath = "$LogRoot\Install-WinGet_Log_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
 $ThisFileName = $MyInvocation.MyCommand.Name
 
+# Time limit for downloading the App Installer bundle (about 217 MB) in Install-WinGet Method 1. Intune runs
+# installs one at a time, so a stalled download would hold up every install behind it.
+$WinGetBundleDownloadTimeoutSec = 1800
+
+# Time limit for the WinGet search run by TestWinGet. A healthy search finishes in seconds; a search that hangs
+# (stalled source, a prompt, a stuck App Installer) would otherwise hold up every install queued behind it.
+$WinGetTestTimeoutSec = 300
+
+# Time limit for each "winget source ..." call in PrepWinGetSources. A source update downloads the source package
+# and normally takes well under a minute; a stalled one would otherwise hold up every install queued behind it.
+$WinGetSourceTimeoutSec = 300
+
 
 
 ###############
@@ -165,6 +177,16 @@ function Test-PathSyntaxValidity {
 
 }
 
+# Invoke-PDWinGetProcess (run WinGet with a time limit and no prompts) lives in its own file, shared with the
+# app detection template. Without it no WinGet check can run, so stop here.
+$InvokePDWinGetProcessScript = Join-Path $PSScriptRoot 'Invoke-PDWinGetProcess.ps1'
+try {
+    . $InvokePDWinGetProcessScript
+} catch {
+    Write-Log "SCRIPT: $ThisFileName | Could not load $InvokePDWinGetProcessScript. Error: $_" "ERROR"
+    Exit 1
+}
+
 # Simple tester to see if current $WinGet path is working. This is used throughout the script to test if WinGet is working at various stages and locations.
 Function TestWinGet {
 
@@ -178,29 +200,26 @@ Function TestWinGet {
 
         PrepWinGetSources
 
+        # Pass = exit code 0 AND the package ID appears in the output
+        $SearchId = 'Microsoft.PowerShell'
         Write-Log "Running test..."
-        #& $WinGet --info --accept-source-agreements| out-null
+        $Search = Invoke-PDWinGetProcess -WinGetPath $WinGet -Arguments "search --id $SearchId --exact --source winget --accept-source-agreements" -TimeoutSec $WinGetTestTimeoutSec
 
-
-        #& $winget search "7zip.7zip" --accept-source-agreements | out-null # this function will force accept of source agreements
-        
-        $WinGetSearchCommand = "& "+"'"+"$winget"+"'"+" search '7zip.7zip' --accept-source-agreements"
-        Start-Process powershell.exe -Wait -NoNewWindow -ArgumentList @(
-            '-NoProfile',
-            '-ExecutionPolicy', 'Bypass',
-            '-Command',
-            $WinGetSearchCommand
-            )
-        
-        If ($LASTEXITCODE -ne 0) {
-            Write-Log "WinGet search command failed with exit code $LASTEXITCODE" "ERROR"
-            Write-Log "Function: $($MyInvocation.MyCommand.Name) | End"
-            Throw "WinGet search command failed with exit code $LASTEXITCODE"
+        If ($Search.TimedOut) {
+            Throw ("WinGet search timed out after {0}s" -f $WinGetTestTimeoutSec)
+        }
+        If ($Search.ExitCode -ne 0) {
+            Throw ("WinGet search failed with exit code {0} (0x{0:X8})" -f $Search.ExitCode)
+        }
+        If ($Search.Output -notlike "*$SearchId*") {
+            Throw "WinGet search exited with code 0 but $SearchId was not in its output"
         }
 
         Write-Log "WinGet working at target destination: $WinGet"
         Write-Log "Function: $($MyInvocation.MyCommand.Name) | End"
 
+        # Callers of Install-WinGet.ps1 check $LASTEXITCODE after it returns
+        $global:LASTEXITCODE = 0
         Return $True
 
     } catch {
@@ -404,7 +423,7 @@ Function Check-WinGet{
                         Write-Log "Current user: $whoami"
                         Write-Log "Running test..."
                         #& $WinGet --info --accept-source-agreements| out-null
-                        & $winget search "7zip.7zip" --accept-source-agreements | out-null # this function will force accept of source agreements
+                        & $winget search "Microsoft.PowerShell" --accept-source-agreements | out-null # this function will force accept of source agreements
                         Write-Log "WinGet working at target destination."
                         Return $True
 
@@ -589,10 +608,126 @@ Function CheckAndInstall-NuGet{
 
 }
 
+function Save-PDDownloadWithDeadline {
+    # Downloads $Url to $OutFile, streaming to disk, with a hard wall-clock limit of $TimeoutSec over the whole
+    # transfer. In Windows PowerShell 5.1, Invoke-WebRequest -TimeoutSec does not bound reading the body, and a
+    # cancellation token may not interrupt a blocked read on .NET Framework, so every network wait (response
+    # headers, each body read) is a Task.Wait bounded by the time left. Redirects are followed.
+    # Throws TimeoutException when the limit is reached; on any failure the partial file is deleted and the
+    # error is thrown. Everything is disposed on every path.
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [int]$TimeoutSec
+    )
+
+    Add-Type -AssemblyName System.Net.Http
+    # Stopwatch, not the system clock: a time sync during setup can move the clock and would stretch or cut the limit.
+    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+    $msLeft = { [int][Math]::Max(0, [Math]::Ceiling(($TimeoutSec * 1000.0) - $elapsed.Elapsed.TotalMilliseconds)) }
+    $timeoutMessage = "Download did not finish within $($TimeoutSec)s: $Url"
+
+    $client = $null
+    $response = $null
+    $source = $null
+    $target = $null
+    try {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $true
+        $client = New-Object System.Net.Http.HttpClient($handler) # The client disposes the handler
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan # The deadline below is the limit
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('PowerDeploy')
+
+        $getTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+        if (-not $getTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+        $response = $getTask.Result
+        if (-not $response.IsSuccessStatusCode) {
+            throw "HTTP $([int]$response.StatusCode) $($response.ReasonPhrase): $Url"
+        }
+        $expectedLength = $response.Content.Headers.ContentLength
+
+        $streamTask = $response.Content.ReadAsStreamAsync()
+        if (-not $streamTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+        $source = $streamTask.Result
+
+        $target = New-Object System.IO.FileStream($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 81920
+        [long]$written = 0
+        while ($true) {
+            $readTask = $source.ReadAsync($buffer, 0, $buffer.Length)
+            if (-not $readTask.Wait((& $msLeft))) { throw (New-Object System.TimeoutException $timeoutMessage) }
+            $read = $readTask.Result
+            if ($read -le 0) { break }
+            $target.Write($buffer, 0, $read)
+            $written += $read
+        }
+        if ($null -ne $expectedLength -and $written -ne $expectedLength) {
+            throw "Download ended early: received $written of $expectedLength bytes: $Url"
+        }
+    } catch {
+        $failure = $_
+        if ($target) { $target.Dispose(); $target = $null }
+        try {
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction Stop }
+        } catch { }
+        throw $failure
+    } finally {
+        if ($target) { $target.Dispose() }
+        if ($source) { $source.Dispose() }
+        if ($response) { $response.Dispose() }
+        if ($client) { $client.Dispose() }
+    }
+}
+
 Function Install-WinGet {
 
-    # Method 1
-    Function Install-WinGet-1-AsherotoScript{
+    # Methods run in name order (Install-WinGet-1-..., -2-, -4-) until one works.
+
+    # Method 1 (runs first): Microsoft's aka.ms/getwinget link, no GitHub API lookup
+    Function Install-WinGet-1-Offline-installer--Add-AppxProvisionedPackage-Online{
+        # TODO: NEEDS TESTING
+        # METHOD: Offline-installer--Add-AppxProvisionedPackage-Online 
+        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
+
+        try {
+
+            Write-Log "Attempting to provision App Installer (offline)..."
+            $temp = join-path $WorkingDirectory "Temp\AppInstaller"
+            #y$temp = Join-Path $env:TEMP "AppInstaller"
+            Write-Log "Creating download folder: $temp"
+            New-Item -path $temp -ItemType "Directory" -Force | Out-Null
+            $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
+            
+            # Use official shortlink which redirects to the current App Installer bundle
+            $url = "https://aka.ms/getwinget"
+            Write-Log "Downloading the App Installer bundle from $url to $bundle (time limit: $($WinGetBundleDownloadTimeoutSec)s)..."
+            try {
+                Save-PDDownloadWithDeadline -Url $url -OutFile $bundle -TimeoutSec $WinGetBundleDownloadTimeoutSec
+            } catch {
+                $downloadError = $_.Exception
+                while ($downloadError.InnerException) { $downloadError = $downloadError.InnerException }
+                Write-Log "App Installer bundle download failed ($($downloadError.GetType().FullName): $($downloadError.Message))" "WARNING"
+                throw
+            }
+            Write-Log "Downloaded the App Installer bundle." "SUCCESS"
+
+            Add-AppxProvisionedPackage -Online -PackagePath $bundle -SkipLicense | Out-Null
+            Write-Log "Provisioned App Installer."
+
+        } catch {
+
+            #throw "Provisioning failed: $($_.Exception.Message)"
+            Write-Log "Provisioning failed: $_" "ERROR"
+            throw "$_"
+
+        }
+
+    }
+
+    # Method 2: third-party winget-install script. It looks up the WinGet release on api.github.com (60
+    # requests per hour per public IP, shared by every device behind the same address), both as SYSTEM and
+    # when run by a local admin, so it runs after Method 1.
+    Function Install-WinGet-2-AsherotoScript{
 
         # METHOD: Asheroto installer script
         Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
@@ -609,14 +744,14 @@ Function Install-WinGet {
             Start-Sleep 3
             $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
             Start-Sleep 3
-            #$result = 
+            #$result =
             winget-install -force # More options to try: https://github.com/asheroto/winget-install
             #ForEach ($line in $result) { Write-Log "WINGET-INSTALL: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
 
             Write-Log "WinGet installed successfully."
 
         } Catch {
-            
+
             Write-Log "Provisioning failed: $_" "ERROR"
             throw "$_"
 
@@ -626,64 +761,8 @@ Function Install-WinGet {
         # $winget = Get-WingetPath
     }
 
-    # Method 2
-    Function Install-WinGet-2-Offline-installer--Add-AppxProvisionedPackage-Online{
-        # TODO: NEEDS TESTING
-        # METHOD: Offline-installer--Add-AppxProvisionedPackage-Online 
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        try {
-
-            Write-Log "Attempting to provision App Installer (offline)..."
-            $temp = join-path $WorkingDirectory "Temp\AppInstaller"
-            #y$temp = Join-Path $env:TEMP "AppInstaller"
-            $Temp
-            Write-Log 'Attempting to do this: New-Item $temp @newItemSplat'
-            New-Item -path $temp -ItemType "Directory" -Force
-            Write-Log 'Attempting to do this: $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"'
-            $bundle = Join-Path $temp "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
-            
-            # Use official shortlink which redirects to the current App Installer bundle
-            Write-Log 'Invoking web requesty'
-            $url = "https://aka.ms/getwinget"
-            Invoke-WebRequest -Uri $url -OutFile $bundle -UseBasicParsing # TODO: Replace with an external script to act as downloader?
-
-            Add-AppxProvisionedPackage -Online -PackagePath $bundle -SkipLicense | Out-Null
-            Write-Log "Provisioned App Installer."
-
-        } catch {
-
-            #throw "Provisioning failed: $($_.Exception.Message)"
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-
-    }
-
-    # Method 3
-    Function Install-WinGet-3-AppXpackage-latestWingetMsixBundle{
-    
-        # TODO: NEEDS TESTING
-        # AppXpackage from latestWingetMsixBundle. SOURCE: https://stackoverflow.com/questions/74166150/install-winget-by-the-command-line-powershell
-        Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
-
-        Try {
-            $progressPreference = 'silentlyContinue'
-            $latestWingetMsixBundleUri = $(Invoke-RestMethod https://api.github.com/repos/microsoft/winget-cli/releases/latest).assets.browser_download_url | Where-Object {$_.EndsWith(".msixbundle")}
-            $latestWingetMsixBundle = $latestWingetMsixBundleUri.Split("/")[-1]
-            Write-Log "Downloading winget to artifacts directory..."
-            Invoke-WebRequest -Uri $latestWingetMsixBundleUri -OutFile "./$latestWingetMsixBundle"
-            Invoke-WebRequest -Uri https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx -OutFile Microsoft.VCLibs.x64.14.00.Desktop.appx
-            Add-AppxPackage Microsoft.VCLibs.x64.14.00.Desktop.appx
-            Add-AppxPackage $latestWingetMsixBundle
-        } Catch {
-
-            Write-Log "Provisioning failed: $_" "ERROR"
-            throw "$_"
-
-        }
-    }
+    # Method 3 was removed: it asked api.github.com for the same bundle Method 1 downloads, and installed it
+    # for the current account only.
 
     # Method 4
     Function Install-WinGet-4-OfficialMethod{
@@ -736,7 +815,6 @@ Function Install-WinGet {
 
             Write-Log "Killing WinGet processes..." # This may not be necessary
             Get-Process winget, AppInstallerCLI -ErrorAction SilentlyContinue | Stop-Process -Force
-            Get-Process msiexec -ErrorAction SilentlyContinue | Stop-Process -Force
             taskkill /IM winget.exe /T /F
             taskkill /IM AppInstallerCLI.exe /T /F
 
@@ -798,10 +876,16 @@ Function PrepWinGetSources{
     Try {
         # Prep sources (first-run) and install packages
         Write-Log "Prepping WinGet source"
-        $result = & $winget source reset --force | Out-String
-        ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
-        $result = & $winget source update | Out-String
-        ForEach ($line in $result) { Write-Log "WINGET: $line" } #; if ($LASTEXITCODE -ne 0) {Write-Log "SCRIPT: $ThisFileName | END | Failed. Exit code: $LASTEXITCODE" "ERROR"; Exit 1 }
+        # A failed or timed-out call is logged and the next one still runs; the result of the WinGet test
+        # (TestWinGet) decides whether WinGet works.
+        ForEach ($SourceArguments in @('source reset --force', 'source update')) {
+            $SourceRun = Invoke-PDWinGetProcess -WinGetPath $winget -Arguments $SourceArguments -TimeoutSec $WinGetSourceTimeoutSec
+            if ($SourceRun.TimedOut) {
+                Write-Log "winget $SourceArguments was stopped after $($WinGetSourceTimeoutSec)s. Continuing." "WARNING"
+            } elseif ($SourceRun.ExitCode -ne 0) {
+                Write-Log ("winget {0} exited with code {1} (0x{1:X8}). Continuing." -f $SourceArguments, $SourceRun.ExitCode) "WARNING"
+            }
+        }
     } Catch {
         Write-Log "Could not prep WinGet sources. Error: $_" "ERROR"
         # throw "$_"
