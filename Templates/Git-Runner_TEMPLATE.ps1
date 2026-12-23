@@ -65,7 +65,7 @@
 
 .PARAMETER ScriptParamsBase64
     You can also pass base64 encoded params for better Intune compatibility using the ScriptParamsBase64 parameter. 
-    This parameter is automatically decoded into a parameter string for the target script.
+    This parameter is automatically decoded, and each value is passed to the target script exactly as it is, never run as code.
     How do you use this parameter? The Generate_Custom-Script_FromTemplate.ps1 will do it for you automatically! See that script for further instuctions.
 
 .PARAMETER RequireOrgKeys
@@ -131,10 +131,111 @@ param(
 ## base64 Decoder ##
 ####################
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 # Handle base64 encoded parameters if provided (for Intune compatibility)
 # The base64 payload is authoritative. Generated custom scripts have this param() block
 # stripped, so $ScriptParams is undeclared there and would otherwise resolve to a leftover
 # session/global variable via dynamic scoping - never trust a pre-existing value.
+
+# What the logs may say about the parameters: one line per parameter, with secrets shown as a state only.
+# Parameters typed by hand are one string without reliable names, so none of it is shown.
+# $ScriptParamsHidden = $true when an error message could repeat something the logs must not show.
+$ScriptParamsLogLines = @('blank')
+$ScriptParamsHidden = $false
+# The decoded parameters as names and values. $null = no base64 payload. Always set here, for the same
+# reason as above: a left-over variable must never be passed on.
+$ScriptParamsTable = $null
+if ($ScriptParams) {
+    $ScriptParamsLogLines = @('hand-typed parameters (hidden)')
+    $ScriptParamsHidden = $true
+}
+
 if ($ScriptParamsBase64) {
     if ($ScriptParams) {
         Write-Host "WARNING: A pre-existing ScriptParams value was found and will be ignored. Using the ScriptParamsBase64 payload instead." -ForegroundColor Yellow
@@ -144,21 +245,30 @@ if ($ScriptParamsBase64) {
         $decodedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ScriptParamsBase64))
         $paramsHash = $decodedJson | ConvertFrom-Json
         
-        # Convert to parameter string
-        $paramArray = @()
+        # Keep the values as values. The target script gets them by splatting, so nothing in them can run as code.
+        $ScriptParamsTable = [ordered]@{}
+        $ScriptParamsLogLines = @()
+        $ScriptParamsHidden = $false
         foreach ($key in $paramsHash.PSObject.Properties.Name) {
             $value = $paramsHash.$key
-            if ($value -is [string]) {
-                $paramArray += "-$key `"$value`""
-            } else {
-                $paramArray += "-$key $value"
+            $shownValue = Get-PDLogValue -Name $key -Value $value
+            $ScriptParamsLogLines += "$key = $shownValue"
+            if ((Test-PDSecretName -Name $key) -or (-not [string]::IsNullOrWhiteSpace([string]$value) -and ($shownValue -cne [string]$value))) { $ScriptParamsHidden = $true }
+            # RegistryChanges is sent as a list with one text in single quotes. The target script takes the text itself.
+            if (($value -is [array]) -and ($value.Count -eq 1)) {
+                $value = $value[0]
+                if (($value -is [string]) -and ($value -match "(?s)\A'(.*)'\z")) { $value = $Matches[1].Replace("''", "'") }
             }
+            # A null is not passed, so the target script uses its own default
+            if ($null -ne $value) { $ScriptParamsTable[$key] = $value }
         }
-        $ScriptParams = $paramArray -join ' '
+        $ScriptParams = $null
         
-        Write-Host "Decoded parameters: $ScriptParams"
+        Write-Host "Decoded parameters:"
+        foreach ($logLine in $ScriptParamsLogLines) { Write-Host "   $logLine" }
     } catch {
-        Write-Host "ERROR: Failed to decode base64 parameters: $_" -ForegroundColor Red
+        # Only the kind of error: its message can repeat part of the decoded text
+        Write-Host "ERROR: Failed to decode base64 parameters: $($_.Exception.GetType().Name)" -ForegroundColor Red
         Exit 1
     }
 }
@@ -214,6 +324,7 @@ $GitLatestTagUrl = "https://gitforwindows.org/latest-tag.txt"   # Plain text: vX
 $GitReleaseDownloadBaseUrl = "https://github.com/git-for-windows/git/releases/download"   # + /<tag>/<installer file>
 $GitDownloadTimeoutSec = 300       # Whole installer download (connect, headers and body)
 $GitInstallerTimeoutSec = 600      # Git installer run; after this it is left running and the run exits 1618
+$GitInstallerSigner = "Johannes Schindelin"   # Exact name (CN) on the certificate that signs the Git installer
 
 # Git commands (Invoke-PDGit). Each git run has a wall-clock limit so a stalled network transfer or a
 # credential prompt cannot hold up the Intune install queue. A git command that fails or times out ends
@@ -227,7 +338,7 @@ $RepoUrl = if ($RepoUrl -notlike "https://*") { "https://$RepoUrl" } else { $Rep
 
 # Insert token into RepoUrl if provided. NOT TESTED YET!
 # git clone https://oauth2:oauth-key-goes-here@github.com/username/repo.git
-if ($RepoToken -ne "") {
+if (-not [string]::IsNullOrEmpty($RepoToken)) {
     # Insert token into URL for authentication
     $RepoUrl = $RepoUrl -replace 'https://', "https://oauth2:$RepoToken@"
 }
@@ -241,6 +352,9 @@ function Write-Log {
         [string]$Message,
         [string]$Level = "INFO"
     )
+    $Message = Protect-PDLogText -Text $Message
+    # The token of this run is known, so it is also hidden wherever it stands on its own
+    if ("$RepoToken".Trim().Length -ge 8) { $Message = $Message.Replace("$RepoToken".Trim(), '***') }
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     
     if ($Level -eq "INFO2") {
@@ -626,6 +740,127 @@ function Invoke-PDGit {
     return $output
 }
 
+# PD-SIGCHECK-BEGIN
+# Checks who signed a downloaded program before it is started. This block is the same in every script that
+# has it; Tests\InstallerSignature.Tests.ps1 checks that.
+
+Function Get-PDSubjectValue {
+
+    # Returns the values of one attribute (such as CN or O) of a certificate subject, as Windows writes it:
+    #   CN=Some Name, OU=Unit, O="Example, Inc.", C=US
+    # Parts are separated by a comma, or by a plus sign when they belong together. A value that holds one of
+    # those characters is in double quotes, and a double quote inside it is written twice. A backslash is an
+    # ordinary character. Returns nothing for a subject that is not written this way from start to end.
+
+    Param([AllowNull()][string]$Subject, [string]$Attribute)
+
+    if ([string]::IsNullOrEmpty($Subject)) { return }
+    $parts = [regex]::Match($Subject, '\A(?:(?<name>(?>[^=,+;"]+))=(?<value>(?>\s*"(?:[^"]|"")*"\s*|[^=,+;"]*))(?:[,+;]|\z))+\z')
+    if (-not $parts.Success) { return }
+    for ($i = 0; $i -lt $parts.Groups['name'].Captures.Count; $i++) {
+        if ($parts.Groups['name'].Captures[$i].Value.Trim() -ne $Attribute) { continue }
+        $text = $parts.Groups['value'].Captures[$i].Value.Trim()
+        if ($text.StartsWith('"')) { $text = $text.Substring(1, $text.Length - 2).Replace('""', '"') }
+        $text
+    }
+}
+
+Function Test-PDInstallerSignature {
+
+    # Checks the Authenticode signature of the file at $Path. The expected signer is given as the exact name
+    # (CN) or the exact organization (O) of the signer certificate. Never throws, never changes the file.
+    # Returns Status, Signer, Message (a sentence for the log) and Result, which is one of:
+    #   Trusted     the signature is valid and the signer is the expected one
+    #   Rejected    the file is not signed, was changed after it was signed, has no signer certificate (an error
+    #               page saved as an .exe, for example), or is missing or unreadable
+    #   Unverified  there is a signer certificate, but it is another signer or Windows could not confirm the
+    #               signature (for example because the root certificate is not on the device)
+    # Only Trusted means that the file is what was expected. The caller decides what to do about Unverified.
+
+    Param([AllowNull()][string]$Path, [string]$SignerName = '', [string]$SignerOrganization = '')
+
+    $result = 'Rejected'
+    $status = 'NotChecked'
+    $reason = ''
+    $signer = 'none'
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction Stop)) { throw 'The file was not found.' }
+
+        $certificate = $null
+        $signature = $null
+        try {
+            try {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            } catch [System.Management.Automation.CommandNotFoundException] {
+                # Windows PowerShell started from PowerShell 7 can find the wrong copy of the module, which it
+                # cannot load. Load its own copy.
+                Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            }
+            if ($null -eq $signature) { throw 'The signature check returned nothing.' }
+            $status = [string]$signature.Status
+            $reason = [string]$signature.StatusMessage
+            $certificate = $signature.SignerCertificate
+        } catch {
+            # Windows could not do the check. Only find out if the file has a signer certificate at all.
+            $status = 'NotChecked'
+            $reason = $_.Exception.Message
+            $fullPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
+            try { $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($fullPath) } catch { $certificate = $null }
+        }
+
+        if ($null -ne $certificate) {
+            $names = @()
+            $organizations = @()
+            try {
+                $signer = [string]$certificate.Subject
+                $names = @(Get-PDSubjectValue -Subject $signer -Attribute 'CN')
+                $organizations = @(Get-PDSubjectValue -Subject $signer -Attribute 'O')
+            } catch {
+                $signer = 'the name could not be read'
+            }
+
+            # Compared character by character: -eq and -ceq skip characters that cannot be seen
+            $isExpected = ($SignerName -ne '') -or ($SignerOrganization -ne '')
+            if (($SignerName -ne '') -and -not (($names.Count -eq 1) -and [string]::Equals($names[0], $SignerName, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+            if (($SignerOrganization -ne '') -and -not (($organizations.Count -eq 1) -and [string]::Equals($organizations[0], $SignerOrganization, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+
+            if (@('NotSigned', 'HashMismatch') -contains $status) {
+                $result = 'Rejected'
+            } elseif (($status -eq 'Valid') -and $isExpected) {
+                $result = 'Trusted'
+            } else {
+                $result = 'Unverified'
+                if ($status -eq 'Valid') { $reason = 'The signature is valid, but this is not the expected signer.' }
+            }
+        }
+    } catch {
+        $result = 'Rejected'
+        $reason = $_.Exception.Message
+    }
+
+    # The signer and the reason can hold text from the file: one line, no invisible characters, limited length
+    $shown = @($signer, $reason) | ForEach-Object {
+        $text = ([string]$_ -replace '[\p{C}\p{Z}]+', ' ').Trim()
+        if ($text.Length -gt 300) { $text = $text.Substring(0, 300) + '...' }
+        $text
+    }
+    $expected = @()
+    if ($SignerName -ne '') { $expected += "CN=$SignerName" }
+    if ($SignerOrganization -ne '') { $expected += "O=$SignerOrganization" }
+    $message = "Signature status: $status. Signer: $($shown[0])."
+    if ($result -ne 'Trusted') { $message += " Expected signer: $($expected -join ', '). $($shown[1])" }
+
+    return [pscustomobject]@{
+        Result  = $result
+        Status  = $status
+        Signer  = $shown[0]
+        Message = $message.Trim()
+    }
+}
+# PD-SIGCHECK-END
+
 function CheckAndInstall-Git {
 
     # Refresh PATH from the registry before checking — this process may have started before a
@@ -718,6 +953,29 @@ function CheckAndInstall-Git {
                     Write-Log "Could not remove the partial installer file at: $installerPath" "WARNING"
                 }
                 Write-Log "SCRIPT: $ThisFileName | END | Git could not be downloaded right now. Exiting with 1618 so Intune retries this install." "WARNING"
+                exit 1618
+            }
+
+            # Check who signed the installer. A file that is not signed, was changed after it was signed, or has
+            # no signer certificate (an error page saved as the installer, for example) is never started.
+            # Any other doubt only gives a warning, on purpose: a brand-new device may not have the root
+            # certificate behind the signer yet, and refusing the installer there would stop Autopilot on every
+            # new device. This can be made strict (continue only on Trusted) once Autopilot logs show the status
+            # Valid on new devices. Windows may try to download that root certificate during the check, within its
+            # own time limits.
+            $signatureCheck = Test-PDInstallerSignature -Path $installerPath -SignerName $GitInstallerSigner
+            if ($signatureCheck.Result -eq 'Trusted') {
+                Write-Log "The Git installer is signed by the expected signer. $($signatureCheck.Message)"
+            } elseif ($signatureCheck.Result -eq 'Unverified') {
+                Write-Log "The signer of the Git installer could not be confirmed. Continuing with the install. $($signatureCheck.Message)" "WARNING"
+            } else {
+                Write-Log "The downloaded Git installer is not signed or is damaged. It is deleted and not started. $($signatureCheck.Message)" "WARNING"
+                try {
+                    if (Test-Path -LiteralPath $installerPath) { Remove-Item -LiteralPath $installerPath -Force -ErrorAction Stop }
+                } catch {
+                    Write-Log "Could not remove the rejected installer file at: $installerPath" "WARNING"
+                }
+                Write-Log "SCRIPT: $ThisFileName | END | Git was not installed. Exiting with 1618 so Intune retries this install." "WARNING"
                 exit 1618
             }
 
@@ -877,7 +1135,7 @@ Write-Log "+++++ Git Runner +++++"
 
 Write-Log "RepoNickName: $RepoNickName"
 Write-Log "RepoUrl: $RepoUrl"
-Write-Log "RepoToken: $RepoToken"
+Write-Log "RepoToken: $(Get-PDLogValue -Name 'RepoToken' -Value $RepoToken)"
 # An empty branch means main (Generate_Install-Command accepts "main (or empty)"; stamped scripts can carry '').
 if ([string]::IsNullOrWhiteSpace($RepoBranch)) { $RepoBranch = "main" }
 Write-Log "RepoBranch: $RepoBranch"
@@ -888,7 +1146,7 @@ Write-Log "DotSourceOnly: $DotSourceOnly"
 Write-Log "InitOnly: $InitOnly"
 Write-Log "installGitOnly: $installGitOnly"
 Write-Log "StashChanges: $StashChanges"
-Write-Log "ScriptParams: $ScriptParams"
+foreach ($logLine in $ScriptParamsLogLines) { Write-Log "ScriptParams: $logLine" }
 Write-Log "RequireOrgKeys: $RequireOrgKeys"
 
 Write-Log "++++++++++++++++++++++"
@@ -1222,10 +1480,14 @@ if (-not (Test-Path $FullScriptPath)) {
 
 # Run the script with parameters
 Write-Log "SCRIPT: $ThisFileName | Running script: $ScriptPath"
-Write-Log "SCRIPT: $ThisFileName | With parameters: $ScriptParams"
+foreach ($logLine in $ScriptParamsLogLines) { Write-Log "SCRIPT: $ThisFileName | With parameter: $logLine" }
 $RunFail = $False
 try {
-    if ($ScriptParams) {
+    if ($null -ne $ScriptParamsTable) {
+        & $FullScriptPath @ScriptParamsTable
+    }
+    elseif ($ScriptParams) {
+        # Parameters typed by hand are PowerShell text
         $command = "& `"$FullScriptPath`" $ScriptParams"
         Invoke-Expression $command
     }
@@ -1245,8 +1507,12 @@ try {
 }
 catch {
     $RunFail = $True
-    Write-Log "SCRIPT: $ThisFileName | ERROR: Script execution failed with exit code/message: $_" "ERROR"
-    $FailMessage = $_
+    # An error message can repeat the command that was run, and with it the parameters. An exit code cannot.
+    $FailMessage = "$_"
+    if ($ScriptParamsHidden -and ($FailMessage -notmatch '^-?\d+$')) {
+        $FailMessage = "$($_.Exception.GetType().Name) (message hidden, it can repeat the parameters)"
+    }
+    Write-Log "SCRIPT: $ThisFileName | ERROR: Script execution failed with exit code/message: $FailMessage" "ERROR"
 }
 
 # Run the Security Manager to ensure strict ACLs on key folders # TODO: This may be overkill, may remove in the future.

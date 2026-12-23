@@ -9,6 +9,7 @@ Run this AFTER you have exported printers to CSV and reviewed the CSV
 
 This script will:
 - Read the reviewed CSV
+- Skip, and list, any printer whose name PowerShell would read as code
 - Build the "printers" section (one entry per row)
 - Build the "drivers" section by de-duplicating on PresetDriver
   (a print server with many printers usually has only a handful of drivers)
@@ -50,6 +51,31 @@ $ExportDir = "$WorkingDirectory\TEMP\PrintServer_Exports"
 $PrinterDriverHelpers = "$PSScriptRoot\PrinterDriver_Helpers.ps1"
 if (-not (Test-Path -LiteralPath $PrinterDriverHelpers)) { throw "Shared printer driver helpers not found at $PrinterDriverHelpers" }
 . $PrinterDriverHelpers
+
+function Get-UnsafePrinterNameReason {
+    <#
+      Says which characters make a printer name unsafe; returns nothing for a safe name.
+      On a device the name is placed between double quotes in PowerShell command text, so anything
+      PowerShell expands there, or anything that ends the quotes, could run as code.
+    #>
+    param([string]$Name)
+
+    # PowerShell drops a backtick without a parse error, so it is looked for by itself.
+    if ($Name.Contains('`')) { 'backtick (`)' }
+
+    # PowerShell accepts these three curly quotes in place of a straight double quote.
+    if ($Name.Contains('"')) { 'double quote (")' }
+    $curlyQuotes = '[' + [char]0x201C + [char]0x201D + [char]0x201E + ']'
+    if ($Name -match $curlyQuotes) { "curly double quote ($(([regex]::Matches($Name, $curlyQuotes) | ForEach-Object Value | Select-Object -Unique) -join ' '))" }
+
+    # PowerShell itself decides about the dollar sign: PRN01$ is plain text, $name and $(...) are not.
+    # The characters reported above are taken out first, so they are not blamed on a dollar sign.
+    $text   = $Name -replace ('[`"]|' + $curlyQuotes), ''
+    $errors = $null
+    $ast    = [System.Management.Automation.Language.Parser]::ParseInput(('"' + $text + '"'), [ref]$null, [ref]$errors)
+    $expandable = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true)
+    if (@($errors).Count -gt 0 -or $expandable) { 'dollar sign ($) followed by text that PowerShell would expand' }
+}
 
 Try {
 
@@ -102,6 +128,8 @@ Try {
         return
     }
 
+    $allRows = @($rows)   # every row of the CSV, for the row numbers in messages
+
     # --- Include column: only printers marked yes are migrated ---------------
     # Same yes values as the bulk tools' sheets: Y, Yes, X, TRUE, 1 (any case). A CSV without the
     # column (older exports) migrates every row.
@@ -111,6 +139,26 @@ Try {
         if ($leftOut.Count) { Write-Host ("Left out (Include not ticked): {0}" -f (($leftOut | ForEach-Object { $_.PrinterName }) -join ', ')) }
         if ($rows.Count -eq 0) {
             Write-Warning "No printer is marked Include. Nothing to convert."
+            return
+        }
+    }
+
+    # --- Skip printer names that PowerShell would read as code ------------
+    # Done before anything is counted or grouped, so a skipped row leaves no driver, driver version
+    # split or extra column behind.
+    $skipped = @()
+    $rows = @(foreach ($row in $rows) {
+        $reasons = @(Get-UnsafePrinterNameReason -Name $row.PrinterName)
+        if ($reasons.Count -eq 0) { $row; continue }
+        $skipped += "Row $([array]::IndexOf($allRows, $row) + 2): $(([string]$row.PrinterName).Trim())   <- $($reasons -join '; ')"
+    })
+    if ($skipped.Count -gt 0) {
+        Write-Host ""
+        Write-Warning "$($skipped.Count) printer(s) skipped. PowerShell would read part of the printer name as code:"
+        $skipped | ForEach-Object { Write-Warning "  $_" }
+        Write-Warning "To include them, rename the print queue on the print server, or change PrinterName in the CSV, without the characters listed. Then run this tool again."
+        if (@($rows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.PrinterName) }).Count -eq 0) {
+            Write-Warning "No printer is left. Nothing to convert."
             return
         }
     }
@@ -186,10 +234,9 @@ Try {
     $printers = @()
     $driverMap = @{}   # PresetDriver -> driver object (first seen)
     $conflicts = @()
-    $rowNum = 1
 
     foreach ($row in $rows) {
-        $rowNum++  # header is line 1
+        $rowNum = [array]::IndexOf($allRows, $row) + 2  # header is line 1
 
         $printerName = ($row.PrinterName).Trim()
         if ([string]::IsNullOrWhiteSpace($printerName)) {
@@ -293,6 +340,7 @@ Try {
     Write-Host ""
     Write-Host "Conversion complete." -ForegroundColor Green
     Write-Host ("  Printers written : {0}" -f $printers.Count)
+    if ($skipped.Count -gt 0) { Write-Host ("  Printers skipped : {0} (unsafe name, listed above)" -f $skipped.Count) -ForegroundColor Yellow }
     Write-Host ("  Distinct drivers : {0}" -f $drivers.Count)
 
     if ($extraColumns.Count -gt 0) {

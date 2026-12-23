@@ -10,8 +10,8 @@
 
     CheckAndInstall-Git calls "exit", so each install scenario runs in a child Windows PowerShell 5.1
     process (the endpoint runtime). The child loads only the needed functions from the template (AST),
-    replaces Get-Command (git is never found unless the case says so), Start-Process and, in most cases,
-    the download helper with stand-ins, and uses short time limits and a per-test mutex name.
+    replaces Get-Command (git is never found unless the case says so), Start-Process, the signature result
+    and, in most cases, the download helper with stand-ins, and uses short time limits and a per-test mutex name.
     The latest-tag URL (and, for real downloads, the release download base URL) point at a small HTTP
     server on 127.0.0.1 started by this file.
     Nothing here installs, uninstalls or looks for the real Git, touches the real
@@ -232,7 +232,7 @@ $cfg = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($cfg.GitRunnerPath, [ref]$null, [ref]$parseErrors)
-foreach ($name in @('Write-Log', 'Get-PDRunningGitInstaller', 'Invoke-PDHttpGet', 'Get-PDLatestGitInstaller', 'Save-PDGitInstaller', 'CheckAndInstall-Git')) {
+foreach ($name in @('Protect-PDLogText', 'Write-Log', 'Get-PDRunningGitInstaller', 'Invoke-PDHttpGet', 'Get-PDLatestGitInstaller', 'Save-PDGitInstaller', 'Get-PDSubjectValue', 'Test-PDInstallerSignature', 'CheckAndInstall-Git')) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $fn) { Write-Host "FATAL: $name not found"; exit 99 }
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -249,6 +249,7 @@ $GitLatestTagUrl = $cfg.TagUrl
 $GitReleaseDownloadBaseUrl = $cfg.DownloadBaseUrl
 $GitDownloadTimeoutSec = [int]$cfg.DownloadTimeoutSec
 $GitInstallerTimeoutSec = [int]$cfg.InstallerTimeoutSec
+$GitInstallerSigner = $cfg.InstallerSigner
 
 function Write-Record { param([string]$Line) Add-Content -LiteralPath $cfg.RecordPath -Value $Line }
 
@@ -258,7 +259,7 @@ function Get-Command {
     param([Parameter(Position = 0)][string]$Name)
     if ($Name -eq 'git') {
         Write-Record 'GET_COMMAND_GIT'
-        if ($cfg.GitFound) { return [pscustomobject]@{ Name = 'git.exe' } }
+        if ($cfg.GitFound -or ($cfg.GitFoundAfterInstall -and $script:InstallerStarted)) { return [pscustomobject]@{ Name = 'git.exe' } }
         return $null
     }
     Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
@@ -282,10 +283,26 @@ if ($cfg.RunningInstaller) {
     function Get-PDRunningGitInstaller { param([string[]]$ProcessName) Write-Record 'RUNNING_CHECK'; return @([pscustomobject]@{ Id = 4242 }) }
 }
 
+# The stand-in installer file has no signature, so the result of the check is a stand-in too
+function Get-AuthenticodeSignature {
+    [CmdletBinding()]
+    param([string]$LiteralPath)
+    Write-Record "SIGNATURE_CHECK=$LiteralPath"
+    if ($cfg.SignatureStatus -eq 'Throw') { throw 'made-up check failure' }
+    $certificate = $null
+    if ($cfg.SignerSubject) { $certificate = [pscustomobject]@{ Subject = $cfg.SignerSubject } }
+    return [pscustomobject]@{ Status = $cfg.SignatureStatus; StatusMessage = 'made-up status text'; SignerCertificate = $certificate }
+}
+
+if ($cfg.FailDelete) {
+    function Remove-Item { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force) Write-Record "DELETE=$LiteralPath"; throw 'made-up delete failure' }
+}
+
 function Start-Process {
     [CmdletBinding()]
     param([string]$FilePath, [string[]]$ArgumentList, [switch]$PassThru)
     Write-Record "START=$FilePath $($ArgumentList -join ' ')"
+    $script:InstallerStarted = $true
     $exe = Join-Path $PSHOME 'powershell.exe'
     if ($cfg.Installer -eq 'Hang') {
         $p = Microsoft.PowerShell.Management\Start-Process -FilePath $exe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 90' -PassThru -WindowStyle Hidden
@@ -313,6 +330,10 @@ function Invoke-GitInstallScenario {
         [string]$Installer = 'Exit',
         [switch]$RunningInstaller,
         [switch]$GitFound,
+        [switch]$GitFoundAfterInstall,
+        [string]$SignatureStatus = 'Valid',
+        [string]$SignerSubject = 'CN=Johannes Schindelin, O=Johannes Schindelin, C=DE',
+        [switch]$FailDelete,
         [switch]$LeftoverInstaller,
         [int]$MutexWaitSec = 5,
         [int]$LookupTimeoutSec = 7,
@@ -340,6 +361,11 @@ function Invoke-GitInstallScenario {
         Installer           = $Installer
         RunningInstaller    = [bool]$RunningInstaller
         GitFound            = [bool]$GitFound
+        GitFoundAfterInstall = [bool]$GitFoundAfterInstall
+        InstallerSigner     = $script:InstallerSigner
+        SignatureStatus     = $SignatureStatus
+        SignerSubject       = $SignerSubject
+        FailDelete          = [bool]$FailDelete
     }
     New-Item -ItemType Directory -Path $cfg.WorkingDirectory -Force | Out-Null
     $installerPath = Join-Path $cfg.WorkingDirectory 'TEMP\git-installer.exe'
@@ -413,6 +439,8 @@ function Assert-LookupRetry {
 # ---------------------------------------------------------------------------
 
 $script:TemplateText = [System.IO.File]::ReadAllText($gitRunnerPath)
+# The value the template ships with, so the cases below also check the name itself
+$script:InstallerSigner = [regex]::Match($script:TemplateText, '(?m)^\$GitInstallerSigner = "([^"]*)"').Groups[1].Value
 
 Add-TestCase 'V01' 'Template keeps the production limits (300 s mutex wait, 30 s lookup, 300 s download, 600 s installer) and the two URLs' {
     Assert-True ($script:TemplateText -match '(?m)^\$GitInstallMutexName = "Global\\PowerDeploy_GitInstall"') 'mutex name'
@@ -673,6 +701,61 @@ Add-TestCase 'G16' 'Harness check: a child that exits while owning the mutex is 
     }
 }
 
+# Who signed the installer. The full table of results is in Tests\InstallerSignature.Tests.ps1; these cases run
+# in a child process, so they also show the real exit code and the mutex.
+
+function Assert-SignatureRetry {
+    param([object]$Result, [string]$Context)
+    Assert-Equal 1618 $Result.ExitCode "exit code ($Context)"
+    Assert-Equal $Result.InstallerPath (Get-RecordValue $Result.Record 'SIGNATURE_CHECK') "checked the downloaded file ($Context)"
+    Assert-True ($null -eq (Get-RecordValue $Result.Record 'START')) "installer not started ($Context)"
+    Assert-Like '*WARNING] The downloaded Git installer is not signed or is damaged.*' $Result.Log "warning ($Context)"
+    Assert-Like '*WARNING] SCRIPT: Git-Runner_TEMPLATE.ps1 | END | Git was not installed. Exiting with 1618*' $Result.Log "end line ($Context)"
+    Assert-Equal 'Released' $Result.MutexState "mutex released ($Context)"
+}
+
+Add-TestCase 'G17' 'Installer not signed, changed after signing, without a signer certificate, or not checkable: deleted, never started, exit 1618' {
+    foreach ($case in @(
+        @{ SignatureStatus = 'NotSigned'; SignerSubject = '' },
+        @{ SignatureStatus = 'HashMismatch' },
+        @{ SignatureStatus = 'UnknownError'; SignerSubject = '' },
+        @{ SignatureStatus = 'Throw'; SignerSubject = '' })) {
+        $r = Invoke-GitInstallScenario @case
+        Assert-SignatureRetry $r $case.SignatureStatus
+        Assert-True (-not (Test-Path -LiteralPath $r.InstallerPath)) "file deleted ($($case.SignatureStatus))"
+    }
+}
+
+Add-TestCase 'G18' 'Rejected installer that cannot be deleted: still exit 1618, mutex released' {
+    $r = Invoke-GitInstallScenario -SignatureStatus 'HashMismatch' -FailDelete
+    Assert-SignatureRetry $r 'delete fails'
+    Assert-Equal $r.InstallerPath (Get-RecordValue $r.Record 'DELETE') 'tried to delete it'
+    Assert-Like '*WARNING] Could not remove the rejected installer file at:*' $r.Log 'logged'
+}
+
+Add-TestCase 'G19' 'Signer present, but the root certificate is missing or it is another signer: a warning, and the install continues to success' {
+    foreach ($case in @(
+        @{ SignatureStatus = 'UnknownError' },
+        @{ SignatureStatus = 'NotTrusted' },
+        @{ SignatureStatus = 'Valid'; SignerSubject = 'CN=Another Signer, C=US' })) {
+        $context = "$($case.SignatureStatus) $($case.SignerSubject)"
+        $r = Invoke-GitInstallScenario @case -GitFoundAfterInstall
+        Assert-Equal 0 $r.ExitCode "exit code ($context)"
+        Assert-True ($r.Record -contains 'RETURNED') "returned normally ($context)"
+        Assert-Like '*git-installer.exe /VERYSILENT /NORESTART' (Get-RecordValue $r.Record 'START') "installer started ($context)"
+        Assert-Like "*WARNING] The signer of the Git installer could not be confirmed. Continuing with the install. Signature status: $($case.SignatureStatus). Signer: CN=*" $r.Log "warning ($context)"
+        Assert-Equal 'Released' $r.MutexState "mutex released ($context)"
+    }
+}
+
+Add-TestCase 'G20' 'Valid signature of the expected signer: logged without a warning, and the install continues to success' {
+    $r = Invoke-GitInstallScenario -GitFoundAfterInstall
+    Assert-Equal 0 $r.ExitCode 'exit code'
+    Assert-Like '*INFO] The Git installer is signed by the expected signer. Signature status: Valid. Signer: CN=Johannes Schindelin,*' $r.Log 'logged'
+    Assert-NotLike '*could not be confirmed*' $r.Log 'no warning'
+    Assert-Equal 'Released' $r.MutexState 'mutex released'
+}
+
 # ---------------------------------------------------------------------------
 # Cases: install command shape (New-IntuneGitRunnerCommand)
 # ---------------------------------------------------------------------------
@@ -680,7 +763,10 @@ Add-TestCase 'G16' 'Harness check: a child that exits while owning the mutex is 
 function Write-Log { param([Parameter(ValueFromRemainingArguments = $true)]$Rest) }
 $ThisFileName = 'Generate_Install-Command.ps1'
 $CustomGitRunnerMakerScript = { 'stub-custom-script.ps1' }
-. ([scriptblock]::Create((Get-FunctionText -Path $generatorPath -Name 'New-IntuneGitRunnerCommand')))
+# The command builder and the functions it uses to keep secrets out of its log lines
+$script:CommandBuilderText = @('Protect-PDLogText', 'Test-PDSecretName', 'Get-PDLogValue', 'Get-PDCommandLogText', 'New-IntuneGitRunnerCommand' |
+    ForEach-Object { Get-FunctionText -Path $generatorPath -Name $_ }) -join "`r`n"
+. ([scriptblock]::Create($script:CommandBuilderText))
 
 $script:ExitEnding = '; if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE } else { exit 1 }'
 $script:ExitSuffix = $script:ExitEnding + '"'
@@ -753,7 +839,7 @@ Add-TestCase 'C06' 'Win32 command over 1024 characters: generation stops with ex
     $dir = Join-Path $script:TempRoot 'cmdlen'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $child = Join-Path $dir 'run.ps1'
-    $fnText = Get-FunctionText -Path $generatorPath -Name 'New-IntuneGitRunnerCommand'
+    $fnText = $script:CommandBuilderText
     $body = @(
         'function Write-Log { param([string]$Message, [string]$Level = "INFO") Write-Output "[$Level] $Message" }'
         '$ThisFileName = "Generate_Install-Command.ps1"'

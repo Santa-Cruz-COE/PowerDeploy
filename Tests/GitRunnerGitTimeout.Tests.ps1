@@ -89,7 +89,7 @@ function Get-FunctionText {
     return $fn.Extent.Text
 }
 
-foreach ($helper in @('Write-Log', 'Invoke-PDGit')) {
+foreach ($helper in @('Protect-PDLogText', 'Write-Log', 'Invoke-PDGit')) {
     . ([scriptblock]::Create((Get-FunctionText -Name $helper)))
 }
 

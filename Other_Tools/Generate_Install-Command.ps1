@@ -11,7 +11,8 @@
 
 .NOTES
 
-    This specific script doesn't do logging, previously out of a desire to keep SAS keys out of logs. Now that log folders are locked down, this is less of a concern.
+    This script logs to Logs\Generator_Logs. SAS keys, tokens and commands that carry them are logged as a state only
+    (set or blank). The full command is in the returned value, the saved TXT file and the clipboard.
 
     Some old notes:
 
@@ -64,11 +65,99 @@ $LogPath = "$LogRoot\$ThisFileName.$DesiredFunction.$RepoNickName.$RepoBranch._L
 # Functions #
 #############
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 function Write-Log {
     param(
         [string]$Message,
         [string]$Level = "INFO"
     )
+    $Message = Protect-PDLogText -Text $Message
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     
     if ($Level -eq "INFO2") {
@@ -112,6 +201,30 @@ function Write-Log {
 
 
 
+function Get-PDCommandLogText {
+
+    # What the log may say about a generated command. Its -ScriptParamsBase64 text is only encoded, not
+    # protected, so it is replaced when any parameter inside is a secret or when it cannot be read.
+
+    param([AllowNull()][object]$Command)
+
+    $CommandText = [string]$Command
+    foreach ($Found in [regex]::Matches($CommandText, "-ScriptParamsBase64 '([^']*)'")) {
+        $HasSecret = $false
+        try {
+            $Decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Found.Groups[1].Value)) | ConvertFrom-Json -ErrorAction Stop
+            foreach ($Property in $Decoded.PSObject.Properties) {
+                $IsBlank = [string]::IsNullOrWhiteSpace([string]$Property.Value)
+                if ((Test-PDSecretName -Name $Property.Name) -or (-not $IsBlank -and ((Get-PDLogValue -Name $Property.Name -Value $Property.Value) -cne [string]$Property.Value))) { $HasSecret = $true }
+            }
+        } catch {
+            $HasSecret = $true
+        }
+        if ($HasSecret) { $CommandText = $CommandText.Replace($Found.Value, "-ScriptParamsBase64 '<parameters hidden>'") }
+    }
+    return (Protect-PDLogText -Text $CommandText)
+}
+
 function New-IntuneGitRunnerCommand {
     param(
         [string]$RepoNickName,
@@ -132,7 +245,7 @@ function New-IntuneGitRunnerCommand {
     Write-Log "RepoBranch: $RepoBranch"
     Write-Log "TargetWorkingDirectory: $TargetWorkingDirectory"
     Write-Log "ScriptPath: $ScriptPath"
-    Write-Log "ScriptParams: $ScriptParams"
+    Write-Log "ScriptParams: $(Get-PDLogValue -Name 'ScriptParams' -Value $ScriptParams)"
     Write-Log "CustomNameModifier: $CustomNameModifier"
     Write-Log "RequireOrgKeys: $RequireOrgKeys"
     Write-Log ""
@@ -164,7 +277,7 @@ function New-IntuneGitRunnerCommand {
     if ($ScriptParams) {
 
         Write-Log "Script parameters to encode:" #-ForegroundColor Cyan
-        $ScriptParams | Format-List | Out-Host
+        foreach ($ParamName in $ScriptParams.Keys) { Write-Log "   $ParamName : $(Get-PDLogValue -Name $ParamName -Value $ScriptParams[$ParamName])" }
 
         # Encode the parameters
         $paramsJson = $ScriptParams | ConvertTo-Json -Compress
@@ -208,13 +321,13 @@ function New-IntuneGitRunnerCommand {
     if ($Win32CommandLine -and $command.Length -gt $Win32CommandLineMaxLength) {
         $commandName = if ($CustomNameModifier) { $CustomNameModifier } else { $ScriptPath }
         Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | The Intune command for '$commandName' is $($command.Length) characters; Intune allows at most $Win32CommandLineMaxLength. Shorten the name or other values that go into this command (for example the app or printer name) and generate it again." "ERROR"
-        Write-Log "Command that was too long: $command" "ERROR"
+        Write-Log "Command that was too long: $(Get-PDCommandLogText $command)" "ERROR"
         Exit 1
     }
 
 
     Write-Log "Custom command generated:" #-ForegroundColor Green
-    Write-Log $command
+    Write-Log (Get-PDCommandLogText $command)
     Write-Log ""
     Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | Creating custom script..." #-ForegroundColor Green
     Write-Log ""
@@ -255,7 +368,7 @@ function ExportTXT {
     # Output the command to a txt file and to clipboard
 
     Write-Log "Final install command:"
-    Write-Log $installCommand #-ForegroundColor Green
+    Write-Log (Get-PDCommandLogText $installCommand) #-ForegroundColor Green
     Write-Log ""
 
 
@@ -367,11 +480,11 @@ Function OrgRegistryChangesString {
     # Check the returned hashtable
     Write-Log "StorageAccountName:         $($EntryValue['StorageAccountName'])"
     Write-Log "PrinterDataJSONpath:        $($EntryValue['PrinterDataJSONpath'])"
-    Write-Log "PrinterContainerSASkey:     $($EntryValue['PrinterContainerSASkey'])"
+    Write-Log "PrinterContainerSASkey:     $(Get-PDLogValue -Name 'PrinterContainerSASkey' -Value $EntryValue['PrinterContainerSASkey'])"
     Write-Log "ApplicationDataJSONpath:    $($EntryValue['ApplicationDataJSONpath'])"
-    Write-Log "ApplicationContainerSASkey: $($EntryValue['ApplicationContainerSASkey'])"
-    Write-Log "CustomRepoURL:              $($EntryValue['CustomRepoURL'])"
-    Write-Log "CustomRepoToken:            $($EntryValue['CustomRepoToken'])"
+    Write-Log "ApplicationContainerSASkey: $(Get-PDLogValue -Name 'ApplicationContainerSASkey' -Value $EntryValue['ApplicationContainerSASkey'])"
+    Write-Log "CustomRepoURL:              $(Get-PDLogValue -Name 'CustomRepoURL' -Value $EntryValue['CustomRepoURL'])"
+    Write-Log "CustomRepoToken:            $(Get-PDLogValue -Name 'CustomRepoToken' -Value $EntryValue['CustomRepoToken'])"
     # End display of parameters
     Write-Log ""
     # Choose the registry changes.
@@ -456,7 +569,7 @@ Function RegRemediationScript {
         # $RegistryChanges = @()
         # $RegistryChanges += '''[-KeyPath "HKEY_LOCAL_MACHINE\SOFTWARE\PowerDeploy-Test" -ValueName "Test" -ValueType "String" -Value "zz"],[-KeyPath "HKEY_LOCAL_MACHINE\SOFTWARE\PowerDeploy-Test" -ValueName "Test 2" -ValueType "String" -Value "zz 2"]'''
 
-        Write-Log "Registry Changes to process: $RegistryChanges" #-ForegroundColor Yellow
+        Write-Log "Registry Changes to process: $(Get-PDLogValue -Name 'RegistryChanges' -Value $RegistryChanges)" #-ForegroundColor Yellow
 
     # Then compose the install command args and run for DETECT
     Write-Log ""
@@ -561,9 +674,8 @@ Function RegRemediationScript {
 # a strict UTF-8 encoder (a value that cannot be encoded, such as a lone surrogate, stops generation),
 # and the SAVED file is read back, parsed, and every value compared with what was meant before it is
 # returned; on any mismatch the file is deleted.
-# This function's own lines log only value names and set/blank, never a value. NOTE: the generator's
-# dispatcher (MAIN, "Function Parameters Breakdown") still logs every FunctionParams value, SAS keys and
-# token included, on this path too; that existing logging is deferred to the security audit.
+# This function's own lines log only value names and set/blank, never a value. The generator's dispatcher
+# (MAIN, "Function Parameters Breakdown") logs SAS keys and the token as set/blank too.
 #
 # Writes TEMP\Custom_Scripts_Output\PowerDeploy-OrgRegistry_<commit>_<yyyyMMdd_HHmmss>.ps1 (UTF-8 with BOM)
 # and returns it to the caller through the same "BuildMe" / $Script:HashPattern pattern as the others.
@@ -824,9 +936,8 @@ Function OrgRegistryPlatformScript {
 # through the "BuildMe" / $Script:HashPattern pattern, the same keys as OrgRegistryPlatformScript:
 # PlatformScript, PlatformScriptSourceCommit, PlatformScriptGeneratedAt, PlatformScriptDeployMode.
 # Callers must pass only DeployMode (KeepAwakeHours / MaxDays have defaults); any other parameter is
-# refused. NOTE: the refusal comes too late to keep a value out of the log: the dispatcher (MAIN,
-# "Function Parameters Breakdown") logs every FunctionParams value before this function runs. So never
-# pass the org registry values (SAS keys, token) here.
+# refused. NOTE: the dispatcher (MAIN, "Function Parameters Breakdown") logs the FunctionParams before
+# this function runs (secrets as set/blank). Still, never pass the org registry values (SAS keys, token) here.
 Function EspKeepAwakePlatformScript {
 
     Param(
@@ -858,8 +969,7 @@ Function EspKeepAwakePlatformScript {
     }
 
     # This is a simple function, so unknown named parameters land in $args instead of failing. Refuse
-    # them: nothing but the parameters above belongs in this script. This message names them only,
-    # but the dispatcher has already logged their values before this function was called.
+    # them: nothing but the parameters above belongs in this script. This message names them only.
     if (@($args).Count -gt 0) {
         $Unexpected = @($args | Where-Object { ($_ -is [string]) -and ($_ -like '-*') } | ForEach-Object { $_.TrimStart('-').TrimEnd(':') })
         Stop-EspKeepAwakeGeneration "Unexpected parameter(s): $($Unexpected -join ', '). Pass only DeployMode (and optionally KeepAwakeHours, MaxDays)."
@@ -1098,7 +1208,7 @@ function InstallPrinterByIP {
         Write-Log "Values retrieved:"
         foreach ($key in $FunctionParams.Keys) {
             $value = $FunctionParams[$key]
-            Write-Log "   $key : $value"
+            Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)"
         }    
 
         # Turn the returned hashtable into variables
@@ -1107,7 +1217,7 @@ function InstallPrinterByIP {
             Set-Variable -Name $key -Value $FunctionParams[$key] -Scope Local
             # Write-Log "Should be: $key = $($ReturnHash[$key])"
             $targetValue = Get-Variable -Name $key -Scope Local
-            Write-Log "Ended up as: $key = $($targetValue.Value)"
+            Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)"
 
         }
 
@@ -1191,9 +1301,9 @@ function InstallPrinterByIP {
 
     # Just for visibility, still log what we *think* we produced
     Write-Log "Return values prepared."
-    Write-Log "   MainInstallCommand     : $script:GI_MainInstallCommand"
+    Write-Log "   MainInstallCommand     : $(Get-PDCommandLogText $script:GI_MainInstallCommand)"
     Write-Log "   MainInstallCommandTXT  : $script:GI_MainInstallCommandTXT"
-    Write-Log "   MainDetectCommand      : $script:GI_MainDetectCommand"
+    Write-Log "   MainDetectCommand      : $(Get-PDCommandLogText $script:GI_MainDetectCommand)"
     Write-Log "   MainDetectCommandTXT   : $script:GI_MainDetectCommandTXT"
     Write-Log "   InstallPrinterScript       : $script:GI_InstallPrinterScript"
     Write-Log "   DetectPrinterScript        : $script:GI_DetectPrinterScript"
@@ -1244,7 +1354,7 @@ function UninstallPrinterByName {
         Write-Log "Values retrieved:"
         foreach ($key in $FunctionParams.Keys) {
             $value = $FunctionParams[$key]
-            Write-Log "   $key : $value"
+            Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)"
         }    
 
         # Turn the returned hashtable into variables
@@ -1253,7 +1363,7 @@ function UninstallPrinterByName {
             Set-Variable -Name $key -Value $FunctionParams[$key] -Scope Local
             # Write-Log "Should be: $key = $($ReturnHash[$key])"
             $targetValue = Get-Variable -Name $key -Scope Local
-            Write-Log "Ended up as: $key = $($targetValue.Value)"
+            Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)"
 
         }
 
@@ -1317,7 +1427,7 @@ function UninstallPrinterByName {
 
     # Just for visibility, still log what we *think* we produced
     Write-Log "Return values prepared."
-    Write-Log "   UninstallCommand     : $script:GI_UninstallCommand"
+    Write-Log "   UninstallCommand     : $(Get-PDCommandLogText $script:GI_UninstallCommand)"
     Write-Log "   UninstallCommandTXT  : $script:GI_UninstallCommandTXT"
     Write-Log "   UninstallPrinterScript  : $script:GI_UninstallPrinterScript"
 
@@ -1515,9 +1625,9 @@ function InstallAppWithJSON {
 
     # Just for visibility, still log what we *think* we produced
     Write-Log "Return values prepared."
-    Write-Log "   MainInstallCommand     : $script:GI_MainInstallCommand"
+    Write-Log "   MainInstallCommand     : $(Get-PDCommandLogText $script:GI_MainInstallCommand)"
     Write-Log "   MainInstallCommandTXT  : $script:GI_MainInstallCommandTXT"
-    Write-Log "   MainDetectCommand      : $script:GI_MainDetectCommand"
+    Write-Log "   MainDetectCommand      : $(Get-PDCommandLogText $script:GI_MainDetectCommand)"
     Write-Log "   MainDetectCommandTXT   : $script:GI_MainDetectCommandTXT"
     Write-Log "   InstallAppScript       : $script:GI_InstallAppScript"
     Write-Log "   DetectAppScript        : $script:GI_DetectAppScript"
@@ -1670,7 +1780,7 @@ function UninstallApp {
 
     # Just for visibility, still log what we *think* we produced
     Write-Log "Return values prepared."
-    Write-Log "   UninstallCommand     : $script:GI_UninstallCommand"
+    Write-Log "   UninstallCommand     : $(Get-PDCommandLogText $script:GI_UninstallCommand)"
     Write-Log "   UninstallCommandTXT  : $script:GI_UninstallCommandTXT"
     Write-Log "   UninstallAppScript  : $script:GI_UninstallAppScript"
 
@@ -1705,7 +1815,7 @@ Write-Log ""
 # Output all vars to command line for debugging
 Write-Log "--- Input Parameters ---"
 Foreach ($var in $PSBoundParameters.GetEnumerator()) {
-    Write-Log "$($var.Key): $($var.Value)"
+    Write-Log "$($var.Key): $(Get-PDLogValue -Name $var.Key -Value $var.Value)"
 }
 
 Write-Log ""
@@ -1720,7 +1830,7 @@ if($FunctionParams -eq $null -or $FunctionParams.Count -eq 0){
     Write-Log ""
 
     ForEach($Param in $FunctionParams.GetEnumerator()){
-        Write-Log "   $($Param.Key): $($Param.Value)"
+        Write-Log "   $($Param.Key): $(Get-PDLogValue -Name $Param.Key -Value $Param.Value)"
     }
 
 }
@@ -1868,7 +1978,7 @@ if ($result -eq "BuildMe") {
 
     Write-Log "Values to return to caller."
     foreach ($key in $result.Keys) {
-        Write-Log "   $key : $($result[$key])"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value (Get-PDCommandLogText $result[$key]))"
     }
 
     #Write-Log "SCRIPT: $ThisFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Returning hashtable above to caller."

@@ -45,7 +45,7 @@ $script:PDBulk = @{
     # installer will use (the PresetDriver's values when one is set).
     ReferenceColumns = @('Department', 'Location', 'Model', 'Asset', 'PrinterIP', 'PortName', 'PresetDriver', 'DriverName', 'INFFile', 'DriverZip', 'Verified', 'Publisher')
     StagedColumns  = @('Include', 'PrinterName', 'IntuneDisplayName', 'RequiredGroups', 'AvailableGroups', 'Department', 'Location', 'PrinterIP', 'Problem', 'Action', 'ExistingAppIds', 'ExistingDisplayNames')
-    ResultColumns  = @('Include', 'PrinterName', 'IntuneDisplayName', 'RequiredGroups', 'AvailableGroups', 'Department', 'Location', 'PrinterIP', 'Problem', 'Action', 'Result', 'Attempts', 'StorageRenewals', 'StorageWaits', 'NewAppId', 'DeletedAppIds', 'BackupFiles', 'Error')
+    ResultColumns  = @('Include', 'PrinterName', 'IntuneDisplayName', 'RequiredGroups', 'AvailableGroups', 'Department', 'Location', 'PrinterIP', 'Problem', 'Action', 'Result', 'Attempts', 'StorageRenewals', 'StorageWaits', 'NewAppId', 'DeletedAppIds', 'BackupFiles', 'Error', 'AssignmentChanges')
 
     # Bulk delete. Only Delete is the operator's; rows are matched by AppId alone.
     DeleteColumns       = @('Delete', 'DisplayName', 'PrinterName', 'DeployMode', 'Version', 'Created', 'AppId')
@@ -921,10 +921,15 @@ function Invoke-PDPrinterBulkCreate {
 
         .DESCRIPTION
         Per printer:
-          1. New-PDPrinterIntuneMetadata (the same builder the wizard uses).
-          2. Invoke-PDIntuneUpload with the group ids resolved at staging. -AllowDuplicateName only
+          1. Override rows only: read the assignments of every old app
+             (Get-PDIntuneReplacementReview). Exclusions and assignment filters are not carried over to
+             the new app, so a row that would lose one, or whose old assignments cannot be read, is
+             Failed here with nothing created. Other differences (groups, settings) are logged, and
+             once the new app exists they are in the row's AssignmentChanges, joined with ' | '.
+          2. New-PDPrinterIntuneMetadata (the same builder the wizard uses).
+          3. Invoke-PDIntuneUpload with the group ids resolved at staging. -AllowDuplicateName only
              for Override rows, whose old app may carry the same name.
-          3. Override rows only, and ONLY after step 2 reported Success: back up, then delete, each
+          4. Override rows only, and ONLY after step 3 reported Success: back up, then delete, each
              old app. If the create failed, the old app is never touched.
 
         .PARAMETER Context
@@ -951,6 +956,7 @@ function Invoke-PDPrinterBulkCreate {
     $work = @(@($StagedRows) | Where-Object { @('Create', 'Override') -contains [string]$_.Action })
     $total = $work.Count
     $index = 0
+    $groupNames = @{}
 
     foreach ($row in @($StagedRows)) {
         $result = [ordered]@{}
@@ -967,6 +973,33 @@ function Invoke-PDPrinterBulkCreate {
         $index++
         $result['Include'] = 'Y'
         $record = $Catalog.ByName[([string]$row.PrinterName).ToLowerInvariant()]
+
+        $review = $null
+        if ([string]$row.Action -eq 'Override') {
+            $newGroups = @(
+                @($row.RequiredIds)  | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Id = [string]$_; DisplayName = ''; Intent = 'required' } }
+                @($row.AvailableIds) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Id = [string]$_; DisplayName = ''; Intent = 'available' } }
+            )
+            $review = Get-PDIntuneReplacementReview -Apps @($row.Matches) -NewGroups $newGroups -AuthContext $AuthContext -GroupNames $groupNames
+
+            if ($null -ne $Log) {
+                foreach ($line in @($review.BlockingLines) + @($review.NoticeLines)) { $null = & $Log ('{0}: {1}' -f $row.PrinterName, $line) 'WARNING' }
+            }
+            if ($review.NeedsConfirmation) {
+                $advice = 'Change this on the existing app in Intune, or replace this printer with Printer--InTune-Setup, which asks first.'
+                if ((@($review.LostExclusions).Count + @($review.LostFilters).Count) -eq 0) {
+                    $advice = 'Check the assignments of the existing app in Intune and run this again, or replace this printer with Printer--InTune-Setup, which asks first.'
+                } elseif (@($review.CannotTell).Count -gt 0) {
+                    $advice = 'Check all assignments of the existing app in Intune, change its exclusions or assignment filters there and run this again, or replace this printer with Printer--InTune-Setup, which asks first.'
+                }
+                $result['Result'] = 'Failed'
+                $result['Error']  = ('Nothing was created and the existing app was not touched, because replacing it could change who gets this printer. {0}. {1}' -f `
+                                    (@($review.BlockingLines) -join '; ').TrimEnd('.'), $advice)
+                $results += [pscustomobject]$result
+                if ($null -ne $OnProgress) { $null = & $OnProgress $index $total $row ([pscustomobject]$result) }
+                continue
+            }
+        }
 
         try {
             # 6>$null: the generator narrates every step with Write-Host, which would bury the
@@ -1070,6 +1103,7 @@ function Invoke-PDPrinterBulkCreate {
         if ($earlierFailures.Count -gt 0) { $result['Error'] = ('Succeeded on attempt {0} after: {1}' -f $attempt, ($earlierFailures -join ' | ')) }
 
         if ([string]$row.Action -eq 'Override') {
+            $result['AssignmentChanges'] = (@($review.NoticeLines) -join ' | ')
             $deleted = @(); $backups = @(); $problems = @()
             foreach ($old in @($row.Matches)) {
                 $oldId = [string]$old.AppId

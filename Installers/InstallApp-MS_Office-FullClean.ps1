@@ -232,6 +232,127 @@ function Write-Log {
     }
 }
 
+# PD-SIGCHECK-BEGIN
+# Checks who signed a downloaded program before it is started. This block is the same in every script that
+# has it; Tests\InstallerSignature.Tests.ps1 checks that.
+
+Function Get-PDSubjectValue {
+
+    # Returns the values of one attribute (such as CN or O) of a certificate subject, as Windows writes it:
+    #   CN=Some Name, OU=Unit, O="Example, Inc.", C=US
+    # Parts are separated by a comma, or by a plus sign when they belong together. A value that holds one of
+    # those characters is in double quotes, and a double quote inside it is written twice. A backslash is an
+    # ordinary character. Returns nothing for a subject that is not written this way from start to end.
+
+    Param([AllowNull()][string]$Subject, [string]$Attribute)
+
+    if ([string]::IsNullOrEmpty($Subject)) { return }
+    $parts = [regex]::Match($Subject, '\A(?:(?<name>(?>[^=,+;"]+))=(?<value>(?>\s*"(?:[^"]|"")*"\s*|[^=,+;"]*))(?:[,+;]|\z))+\z')
+    if (-not $parts.Success) { return }
+    for ($i = 0; $i -lt $parts.Groups['name'].Captures.Count; $i++) {
+        if ($parts.Groups['name'].Captures[$i].Value.Trim() -ne $Attribute) { continue }
+        $text = $parts.Groups['value'].Captures[$i].Value.Trim()
+        if ($text.StartsWith('"')) { $text = $text.Substring(1, $text.Length - 2).Replace('""', '"') }
+        $text
+    }
+}
+
+Function Test-PDInstallerSignature {
+
+    # Checks the Authenticode signature of the file at $Path. The expected signer is given as the exact name
+    # (CN) or the exact organization (O) of the signer certificate. Never throws, never changes the file.
+    # Returns Status, Signer, Message (a sentence for the log) and Result, which is one of:
+    #   Trusted     the signature is valid and the signer is the expected one
+    #   Rejected    the file is not signed, was changed after it was signed, has no signer certificate (an error
+    #               page saved as an .exe, for example), or is missing or unreadable
+    #   Unverified  there is a signer certificate, but it is another signer or Windows could not confirm the
+    #               signature (for example because the root certificate is not on the device)
+    # Only Trusted means that the file is what was expected. The caller decides what to do about Unverified.
+
+    Param([AllowNull()][string]$Path, [string]$SignerName = '', [string]$SignerOrganization = '')
+
+    $result = 'Rejected'
+    $status = 'NotChecked'
+    $reason = ''
+    $signer = 'none'
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction Stop)) { throw 'The file was not found.' }
+
+        $certificate = $null
+        $signature = $null
+        try {
+            try {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            } catch [System.Management.Automation.CommandNotFoundException] {
+                # Windows PowerShell started from PowerShell 7 can find the wrong copy of the module, which it
+                # cannot load. Load its own copy.
+                Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            }
+            if ($null -eq $signature) { throw 'The signature check returned nothing.' }
+            $status = [string]$signature.Status
+            $reason = [string]$signature.StatusMessage
+            $certificate = $signature.SignerCertificate
+        } catch {
+            # Windows could not do the check. Only find out if the file has a signer certificate at all.
+            $status = 'NotChecked'
+            $reason = $_.Exception.Message
+            $fullPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
+            try { $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($fullPath) } catch { $certificate = $null }
+        }
+
+        if ($null -ne $certificate) {
+            $names = @()
+            $organizations = @()
+            try {
+                $signer = [string]$certificate.Subject
+                $names = @(Get-PDSubjectValue -Subject $signer -Attribute 'CN')
+                $organizations = @(Get-PDSubjectValue -Subject $signer -Attribute 'O')
+            } catch {
+                $signer = 'the name could not be read'
+            }
+
+            # Compared character by character: -eq and -ceq skip characters that cannot be seen
+            $isExpected = ($SignerName -ne '') -or ($SignerOrganization -ne '')
+            if (($SignerName -ne '') -and -not (($names.Count -eq 1) -and [string]::Equals($names[0], $SignerName, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+            if (($SignerOrganization -ne '') -and -not (($organizations.Count -eq 1) -and [string]::Equals($organizations[0], $SignerOrganization, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+
+            if (@('NotSigned', 'HashMismatch') -contains $status) {
+                $result = 'Rejected'
+            } elseif (($status -eq 'Valid') -and $isExpected) {
+                $result = 'Trusted'
+            } else {
+                $result = 'Unverified'
+                if ($status -eq 'Valid') { $reason = 'The signature is valid, but this is not the expected signer.' }
+            }
+        }
+    } catch {
+        $result = 'Rejected'
+        $reason = $_.Exception.Message
+    }
+
+    # The signer and the reason can hold text from the file: one line, no invisible characters, limited length
+    $shown = @($signer, $reason) | ForEach-Object {
+        $text = ([string]$_ -replace '[\p{C}\p{Z}]+', ' ').Trim()
+        if ($text.Length -gt 300) { $text = $text.Substring(0, 300) + '...' }
+        $text
+    }
+    $expected = @()
+    if ($SignerName -ne '') { $expected += "CN=$SignerName" }
+    if ($SignerOrganization -ne '') { $expected += "O=$SignerOrganization" }
+    $message = "Signature status: $status. Signer: $($shown[0])."
+    if ($result -ne 'Trusted') { $message += " Expected signer: $($expected -join ', '). $($shown[1])" }
+
+    return [pscustomobject]@{
+        Result  = $result
+        Status  = $status
+        Signer  = $shown[0]
+        Message = $message.Trim()
+    }
+}
+# PD-SIGCHECK-END
+
 function InstallCheck {
 
 
@@ -428,6 +549,21 @@ Try {
 
 # 3. Extract the tool silently to get setup.exe
 Write-Log "Extracting setup.exe..." 
+# Only start it if it is signed by Microsoft and unchanged
+$SignatureCheck = Test-PDInstallerSignature -Path $odtExe -SignerOrganization 'Microsoft Corporation'
+if ($SignatureCheck.Result -ne 'Trusted') {
+
+    Write-Log "The downloaded Office Deployment Tool is not a valid file signed by Microsoft Corporation, so it is not started. $($SignatureCheck.Message)" "ERROR"
+    Try {
+        If (Test-Path -LiteralPath $odtExe) { Remove-Item -LiteralPath $odtExe -Force -ErrorAction Stop }
+        Write-Log "Deleted the download: $odtExe"
+    } Catch {
+        Write-Log "Could not delete the download at: $odtExe" "WARNING"
+    }
+    Exit 1
+
+}
+Write-Log "The Office Deployment Tool is signed by Microsoft Corporation. $($SignatureCheck.Message)"
 Start-Process -FilePath $odtExe -ArgumentList "/quiet /extract:`"$workDir`"" -Wait -NoNewWindow
 Start-Sleep -Seconds 3
 if (Test-Path $setupExe) { 

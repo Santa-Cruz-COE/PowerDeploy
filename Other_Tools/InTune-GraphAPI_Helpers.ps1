@@ -1381,7 +1381,8 @@ function Get-PDGraphServiceMessage {
         }
     }
 
-    $text = ($text -replace '\s+', ' ')
+    # One line without control characters: it is shown on the console and may repeat an object's name.
+    $text = (($text -replace '\s+', ' ') -replace '\p{C}', '')
     $text = Remove-UrlCredential $text
 
     if ($text.Length -gt [int]$script:PDGraph.MaxErrorBodyChars) {
@@ -1813,13 +1814,18 @@ function Get-PDGraphCollection {
         Collects every value across a Graph collection and its @odata.nextLink pages.
         Each nextLink is verified to be an https Graph URL before it is followed, and
         authorization is therefore only ever forwarded to Graph (spec 11.1).
+
+        -RequireValue throws when a page is empty, carries no list, or has a null or nested-list entry
+        (which Get-PDGraphItems would drop or flatten), for callers that must not mistake such an
+        answer for "there are none".
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [AllowNull()][object]$AuthContext,
         [string]$Stage,
         [int]$MaxPages = 200,
-        [string]$Description = 'collection page'
+        [string]$Description = 'collection page',
+        [switch]$RequireValue
     )
 
     $values  = @()
@@ -1839,6 +1845,20 @@ function Get-PDGraphCollection {
         }
 
         $page = Invoke-PDGraphRequest -Method Get -Uri $target -AuthContext $AuthContext -RetryMode 'Read' -Stage $Stage -Description $Description
+
+        if ($RequireValue) {
+            # Read off the property itself: an empty list handed back by a function becomes $null.
+            $valueMember = $null
+            if ($null -ne $page -and $page -isnot [string]) { $valueMember = $page.PSObject.Properties['value'] }
+            if ($null -eq $valueMember -or $valueMember.Value -isnot [array]) {
+                Stop-PDGraphError -Message ('Microsoft Graph answered without a list ({0}).' -f $Description) -Stage $Stage
+            }
+            foreach ($entry in $valueMember.Value) {
+                if ($null -eq $entry -or $entry -is [System.Array]) {
+                    Stop-PDGraphError -Message ('Microsoft Graph answered with an empty entry in the list ({0}).' -f $Description) -Stage $Stage
+                }
+            }
+        }
 
         if ($null -eq $page) { break }
 
@@ -3990,6 +4010,449 @@ function Compare-PDIntuneAssignmentSet {
 }
 
 # ---------------------------------------------------------------------------
+# App replacement: what the old app's assignments hold that the new app would not
+# ---------------------------------------------------------------------------
+#
+# Replacing an app creates a new one from the groups that were typed, then deletes the old one.
+# Exclusions, assignment filters and assignment settings are never carried over, so everything here
+# exists to say what would be lost BEFORE anything is created. Reads only; the single-app path in
+# Setup.ps1 and the bulk printer tool use the same review.
+
+function Get-PDIntuneSettingLeaves {
+    <#
+        .SYNOPSIS
+        Every non-null value inside an assignment's settings, as { Path; Value } with Value as text.
+        Nulls and @odata annotations are left out.
+    #>
+    param([AllowNull()][object]$Value, [string]$Path = '')
+
+    if ($null -eq $Value) { return }
+
+    $names = $null
+    if ($Value -is [System.Collections.IDictionary]) { $names = @($Value.Keys | ForEach-Object { [string]$_ }) }
+    elseif ($Value -is [System.Management.Automation.PSCustomObject]) { $names = @($Value.PSObject.Properties | ForEach-Object { [string]$_.Name }) }
+
+    if ($null -ne $names) {
+        foreach ($name in $names) {
+            if ($name -like '*@odata.*') { continue }
+            $childPath = $name
+            if (-not [string]::IsNullOrEmpty($Path)) { $childPath = $Path + '.' + $name }
+            Get-PDIntuneSettingLeaves -Value (Get-PDGraphPropertyValue -Object $Value -Name $name) -Path $childPath
+        }
+        return
+    }
+
+    # ConvertFrom-Json turns an ISO date into a DateTime on PowerShell 7 and leaves it a string on 5.1.
+    $text = ''
+    if ($Value -is [DateTime]) { $text = $Value.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture) }
+    else { $text = (@($Value | ForEach-Object { [string]$_ }) -join ', ') }
+
+    if ([string]::IsNullOrEmpty($Path)) { $Path = 'settings' }
+    [pscustomobject]@{ Path = $Path; Value = $text }
+}
+
+function Get-PDIntuneAssignmentCustomSettings {
+    <#
+        .SYNOPSIS
+        The settings of one assignment that a new app would not have, as 'name = value' text.
+
+        .DESCRIPTION
+        PowerDeploy sends no assignment settings (New-PDIntuneAssignmentPayload), so the comparison is
+        with what Intune then stores by itself: notifications showAll, delivery optimization
+        notConfigured, everything else null. A setting this function does not know is reported when
+        it holds anything other than an "off" value, rather than being ignored.
+    #>
+    param([AllowNull()][object]$Assignment)
+
+    $leaves = @(Get-PDIntuneSettingLeaves -Value (Get-PDGraphPropertyValue -Object $Assignment -Name 'settings'))
+    $hasInstallTime = (@($leaves | Where-Object { $_.Path -like 'installTimeSettings.*DateTime' }).Count -gt 0)
+
+    foreach ($leaf in $leaves) {
+        if ($leaf.Path -notlike 'restartSettings.*') {
+            if (@('', 'notConfigured', 'none', 'False', '0') -contains ([string]$leaf.Value).Trim()) { continue }
+            if ($leaf.Path -eq 'notifications' -and $leaf.Value -eq 'showAll') { continue }
+            if ($leaf.Path -eq 'installTimeSettings.useLocalTime' -and -not $hasInstallTime) { continue }
+        }
+        '{0} = {1}' -f $leaf.Path, $leaf.Value
+    }
+}
+
+function Get-PDIntuneAssignmentSourceText {
+    <# '' for an assignment made directly on the app; otherwise how it was assigned ('assigned through a policy set'). #>
+    param([AllowNull()][object]$Assignment)
+
+    $source = ([string](Get-PDGraphPropertyValue -Object $Assignment -Name 'source')).Trim()
+    if ([string]::IsNullOrWhiteSpace($source) -or $source -eq 'direct') { return '' }
+    if ($source -eq 'policySets') { return 'assigned through a policy set' }
+    return ("assigned through '{0}', not directly on the app" -f $source)
+}
+
+function ConvertTo-PDIntuneAssignmentRow {
+    <#
+        .SYNOPSIS
+        One assignment as Graph returned it -> the flat row the replacement review works with.
+
+        .OUTPUTS
+        { AppId; AppName; Kind = Include | Exclude | Unknown; GroupId; GroupName; Intent; TargetType;
+          FilterId; FilterType; Settings = string[]; Source; Problem }. GroupId is /AllDevices or /AllUsers for
+        a built-in target. Kind Unknown means the assignment could not be understood (Problem says
+        why); callers must treat it as "cannot tell", never as "no assignment".
+    #>
+    param(
+        [AllowNull()][object]$Assignment,
+        [AllowNull()][string]$AppId,
+        [AllowNull()][string]$AppName
+    )
+
+    $target  = Get-PDGraphPropertyValue -Object $Assignment -Name 'target'
+    $type    = ([string](Get-PDGraphPropertyValue -Object $target -Name '@odata.type')).Trim().TrimStart('#')
+    $groupId = ([string](Get-PDGraphPropertyValue -Object $target -Name 'groupId')).Trim()
+    $intent  = ([string](Get-PDGraphPropertyValue -Object $Assignment -Name 'intent')).Trim()
+
+    $row = [pscustomobject]@{
+        AppId = [string]$AppId; AppName = [string]$AppName; Kind = 'Unknown'; GroupId = $groupId; GroupName = ''
+        Intent = $intent; TargetType = $type; FilterId = ''; FilterType = ''
+        Settings = @(Get-PDIntuneAssignmentCustomSettings -Assignment $Assignment)
+        Source = (Get-PDIntuneAssignmentSourceText -Assignment $Assignment); Problem = ''
+    }
+
+    # No filter is a null or all-zero id, or the type 'none'. A real id with any other type counts.
+    $filterId   = ([string](Get-PDGraphPropertyValue -Object $target -Name 'deviceAndAppManagementAssignmentFilterId')).Trim()
+    $filterType = ([string](Get-PDGraphPropertyValue -Object $target -Name 'deviceAndAppManagementAssignmentFilterType')).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($filterId) -and $filterId -ne [guid]::Empty.ToString() -and $filterType -ne 'none') {
+        $row.FilterId   = $filterId
+        $row.FilterType = $(if ([string]::IsNullOrWhiteSpace($filterType)) { 'type not reported' } else { $filterType })
+    }
+
+    $builtIn = Get-PDBuiltInAssignmentTargetByType -ODataType $type
+    if ($null -ne $builtIn) {
+        $row.Kind      = 'Include'
+        $row.GroupId   = $builtIn
+        $row.GroupName = [string]$script:PDGraph.BuiltInTargets[$builtIn.ToLowerInvariant()].DisplayName
+    } elseif ($type -eq 'microsoft.graph.groupAssignmentTarget') {
+        $row.Kind = 'Include'
+    } elseif ($type -eq 'microsoft.graph.exclusionGroupAssignmentTarget') {
+        $row.Kind = 'Exclude'
+    }
+
+    if ($row.Kind -eq 'Unknown') {
+        $row.Problem = $(if ([string]::IsNullOrWhiteSpace($type)) { 'an assignment without a target type' } else { "an assignment with an unrecognized target type '{0}'" -f $type })
+    } elseif ([string]::IsNullOrWhiteSpace($row.GroupId)) {
+        $row.Kind    = 'Unknown'
+        $row.Problem = 'a group assignment without a group ID'
+    } elseif ($row.Kind -eq 'Include' -and [string]::IsNullOrWhiteSpace($intent)) {
+        $row.Kind    = 'Unknown'
+        $row.Problem = 'an assignment without an intent'
+    }
+
+    return $row
+}
+
+function Set-PDIntuneGroupNames {
+    <#
+        .SYNOPSIS
+        Fills in the display names that are still missing on assignment rows (GroupId / GroupName) or
+        resolved groups (Id / DisplayName). A name that cannot be read stays empty, and the group is
+        then shown by its ID: a name is for the reader and never decides anything.
+
+        .PARAMETER Cache
+        Lower-cased group ID -> name. Each group is looked up once per cache.
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Rows,
+        [string]$IdProperty = 'GroupId',
+        [string]$NameProperty = 'GroupName',
+        [AllowNull()][object]$AuthContext,
+        [Parameter(Mandatory = $true)][hashtable]$Cache,
+        [string]$Stage = 'Replace'
+    )
+
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        $id = ([string]$row.$IdProperty).Trim()
+        if ([string]::IsNullOrWhiteSpace($id) -or $id.StartsWith('/')) { continue }
+        if (-not [string]::IsNullOrWhiteSpace([string]$row.$NameProperty)) { continue }
+
+        $key = $id.ToLowerInvariant()
+        if (-not $Cache.ContainsKey($key)) {
+            $Cache[$key] = ''
+            try {
+                $path  = New-PDGraphQueryPath -Path ([string]$script:PDGraph.GroupsPath + '/' + [System.Uri]::EscapeDataString($id)) -Query @{ '$select' = 'id,displayName' }
+                $group = Invoke-PDGraphRequest -Method Get -Uri $path -AuthContext $AuthContext -RetryMode 'Read' -Stage $Stage -Description 'group name'
+                $Cache[$key] = [string](Get-PDGraphPropertyValue -Object $group -Name 'displayName')
+            } catch {
+                if ((Get-PDGraphErrorInfo -ErrorRecord $_).Status -eq 404) { $Cache[$key] = '(group not found)' }
+            }
+        }
+        $row.$NameProperty = [string]$Cache[$key]
+    }
+}
+
+function Get-PDIntuneAppAssignments {
+    <#
+        .SYNOPSIS
+        Every assignment of one Intune app, as ConvertTo-PDIntuneAssignmentRow rows. Reads only.
+
+        .DESCRIPTION
+        Throws when the assignments cannot be read, and when Intune answers without a list: "no
+        assignments" and "could not tell" must never look the same to a caller about to replace the
+        app. A group name that cannot be read is not a failure; that row keeps the group ID.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$AppId,
+        [AllowNull()][string]$AppName,
+        [AllowNull()][object]$AuthContext,
+        [AllowNull()][hashtable]$GroupNames,
+        [switch]$SkipGroupNames,
+        [string]$Stage = 'Replace'
+    )
+
+    $path  = [string]$script:PDGraph.MobileAppsPath + '/' + [System.Uri]::EscapeDataString($AppId) + '/assignments'
+    $items = Get-PDGraphCollection -Path $path -AuthContext $AuthContext -Stage $Stage -Description ('read assignments of ' + $AppId) -RequireValue
+
+    $rows = @()
+    foreach ($item in @($items)) {
+        if ($null -eq $item) { continue }
+        $rows += ConvertTo-PDIntuneAssignmentRow -Assignment $item -AppId $AppId -AppName $AppName
+    }
+
+    if (-not $SkipGroupNames) {
+        if ($null -eq $GroupNames) { $GroupNames = @{} }
+        Set-PDIntuneGroupNames -Rows $rows -AuthContext $AuthContext -Cache $GroupNames -Stage $Stage
+    }
+    return $rows
+}
+
+function Get-PDIntuneGroupLabel {
+    <# A group as a person reads it: 'IT PCs (<id>)', the bare ID without a name, or 'All devices (built-in Intune target)'. #>
+    param([AllowNull()][string]$Id, [AllowNull()][string]$Name)
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return [string]$Id }
+    if (([string]$Id).StartsWith('/')) { return $Name }
+    return ('{0} ({1})' -f $Name, $Id)
+}
+
+function Get-PDIntuneAssignmentText {
+    <#
+        .SYNOPSIS
+        One assignment row as a person reads it: 'required: IT PCs (<id>)',
+        'required, EXCLUDED: Loaners (<id>)', plus its filter and non-default settings.
+    #>
+    param([Parameter(Mandatory = $true)][object]$Row)
+
+    if ($Row.Kind -eq 'Unknown') { return ('Not understood: {0}' -f $Row.Problem) }
+
+    $text = '{0}: {1}' -f $Row.Intent, (Get-PDIntuneGroupLabel -Id $Row.GroupId -Name $Row.GroupName)
+    if ($Row.Kind -eq 'Exclude') {
+        $text = '{0}, EXCLUDED: {1}' -f $(if ($Row.Intent) { $Row.Intent } else { 'any intent' }), (Get-PDIntuneGroupLabel -Id $Row.GroupId -Name $Row.GroupName)
+    }
+    if ($Row.FilterId) { $text += ' [assignment filter: {0} {1}]' -f $Row.FilterType, $Row.FilterId }
+    if (@($Row.Settings).Count -gt 0) { $text += ' [{0}]' -f (@($Row.Settings) -join '; ') }
+    if ($Row.Source) { $text += ' [{0}]' -f $Row.Source }
+    return $text
+}
+
+function Compare-PDIntuneReplacementAssignments {
+    <#
+        .SYNOPSIS
+        What replacing the old app(s) with one new app, assigned only to NewGroups, would change.
+        Pure; it issues no requests.
+
+        .PARAMETER Existing
+        Rows from Get-PDIntuneAppAssignments, for every app that would be replaced.
+
+        .PARAMETER NewGroups
+        The groups the new app gets: { Id; DisplayName; Intent }, Id being /AllDevices or /AllUsers for
+        a built-in target. This is the shape Invoke-PDIntuneUpload returns as ResolvedGroups.
+
+        .PARAMETER ReadErrors
+        One text per app whose assignments could not be read.
+
+        .PARAMETER ShowAppId
+        Name the app an exclusion, filter or setting belongs to (several apps are being replaced).
+
+        .OUTPUTS
+        { CannotTell; LostExclusions; LostFilters; LostSettings; LostPolicySets; DroppedGroups;
+          DroppedAssignments (the group keeps its other intent); ChangedGroups; AddedGroups (empty
+          when anything is CannotTell: "not assigned today" would be a guess) (all string[]);
+          BlockingLines = CannotTell, LostExclusions and LostFilters, labelled: never go on without an
+                          explicit yes;
+          NoticeLines   = the other changes, labelled: say them;
+          NeedsConfirmation = there are BlockingLines }
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Existing,
+        [AllowNull()][AllowEmptyCollection()][object[]]$NewGroups,
+        [AllowNull()][AllowEmptyCollection()][string[]]$ReadErrors,
+        [switch]$ShowAppId
+    )
+
+    $cannotTell = @(@($ReadErrors) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $exclusions = @(); $filters = @(); $settings = @(); $policySets = @(); $dropped = @(); $droppedIntents = @(); $changed = @(); $added = @()
+
+    $wanted = @()
+    foreach ($group in @($NewGroups)) {
+        if ($null -eq $group) { continue }
+        $id = ([string](Get-PDGraphPropertyValue -Object $group -Name 'Id')).Trim()
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+        $wanted += [pscustomobject]@{
+            Id     = $id
+            Intent = ([string](Get-PDGraphPropertyValue -Object $group -Name 'Intent')).Trim().ToLowerInvariant()
+            Label  = (Get-PDIntuneGroupLabel -Id $id -Name ([string](Get-PDGraphPropertyValue -Object $group -Name 'DisplayName')))
+        }
+    }
+
+    # Who has the app today, by group and by group + intent, over all the old apps.
+    $includedIds = @{}; $includedIntents = @{}
+    foreach ($row in @($Existing)) {
+        if ($null -eq $row -or $row.Kind -ne 'Include') { continue }
+        $includedIds[$row.GroupId.ToLowerInvariant()] = $true
+        $includedIntents[($row.GroupId + '|' + $row.Intent).ToLowerInvariant()] = $true
+    }
+
+    foreach ($row in @($Existing)) {
+        if ($null -eq $row) { continue }
+        $inApp = ''
+        if ($ShowAppId) { $inApp = ' in app {0}' -f $row.AppId }
+
+        if ($row.Kind -eq 'Unknown') {
+            $cannotTell += ('app {0} has {1}' -f $row.AppId, $row.Problem)
+            continue
+        }
+
+        $label = Get-PDIntuneGroupLabel -Id $row.GroupId -Name $row.GroupName
+        if ($row.Kind -eq 'Exclude') {
+            $exclusions += ('{0} is excluded{1}{2}' -f $label, $(if ($row.Intent) { " from '{0}'" -f $row.Intent } else { '' }), $inApp)
+            continue
+        }
+
+        if ($row.FilterId) { $filters += ("{0} filter {1} on {2}, '{3}'{4}" -f $row.FilterType, $row.FilterId, $label, $row.Intent, $inApp) }
+        if ($row.Source) { $policySets += ("{0}, '{1}' is {2}; the new app is not{3}" -f $label, $row.Intent, $row.Source, $inApp) }
+        foreach ($setting in @($row.Settings)) { $settings += ("{0} on {1}, '{2}'{3}" -f $setting, $label, $row.Intent, $inApp) }
+
+        $sameGroup = @($wanted | Where-Object { $_.Id -eq $row.GroupId })
+        if ($sameGroup.Count -eq 0) {
+            $dropped += ("{0}, '{1}'" -f $label, $row.Intent)
+        } elseif (@($sameGroup | Where-Object { $_.Intent -eq $row.Intent }).Count -eq 0) {
+            $newIntent = [string]$sameGroup[0].Intent
+            if ($includedIntents.ContainsKey(($row.GroupId + '|' + $newIntent).ToLowerInvariant())) {
+                $droppedIntents += ("{0}, '{1}' ('{2}' stays)" -f $label, $row.Intent, $newIntent)
+            } else {
+                $changed += ("{0}: '{1}' becomes '{2}'" -f $label, $row.Intent, $newIntent)
+            }
+        }
+    }
+
+    # With an app or an assignment that is not known, "not assigned today" would be a guess.
+    if ($cannotTell.Count -eq 0) {
+        foreach ($group in $wanted) {
+            if (-not $includedIds.ContainsKey($group.Id.ToLowerInvariant())) { $added += ("{0}, '{1}'" -f $group.Label, $group.Intent) }
+        }
+    }
+
+    $result = [pscustomobject]@{
+        CannotTell     = @($cannotTell | Select-Object -Unique)
+        LostExclusions = @($exclusions | Select-Object -Unique)
+        LostFilters    = @($filters    | Select-Object -Unique)
+        LostSettings   = @($settings   | Select-Object -Unique)
+        LostPolicySets = @($policySets | Select-Object -Unique)
+        DroppedGroups  = @($dropped    | Select-Object -Unique)
+        DroppedAssignments = @($droppedIntents | Select-Object -Unique)
+        ChangedGroups  = @($changed    | Select-Object -Unique)
+        AddedGroups    = @($added      | Select-Object -Unique)
+        BlockingLines  = @()
+        NoticeLines    = @()
+        NeedsConfirmation = $false
+    }
+    $result.BlockingLines = @(
+        @($result.CannotTell)     | ForEach-Object { 'Cannot tell: ' + $_ }
+        @($result.LostExclusions) | ForEach-Object { 'Exclusion lost: ' + $_ }
+        @($result.LostFilters)    | ForEach-Object { 'Assignment filter lost: ' + $_ }
+    )
+    $result.NoticeLines = @(
+        @($result.LostSettings)  | ForEach-Object { 'Setting lost: ' + $_ }
+        @($result.LostPolicySets) | ForEach-Object { 'Policy set lost: ' + $_ }
+        @($result.DroppedGroups) | ForEach-Object { 'Group dropped: ' + $_ }
+        @($result.DroppedAssignments) | ForEach-Object { 'Assignment dropped: ' + $_ }
+        @($result.ChangedGroups) | ForEach-Object { 'Intent changed: ' + $_ }
+        @($result.AddedGroups)   | ForEach-Object { 'Group added: ' + $_ }
+    )
+    $result.NeedsConfirmation = (@($result.BlockingLines).Count -gt 0)
+    return $result
+}
+
+function Get-PDIntuneReplacementReview {
+    <#
+        .SYNOPSIS
+        Reads the assignments of every app that would be replaced and compares them with the groups
+        the new app would get. Call it before anything is created. Reads only; never throws: an app
+        that cannot be read is a CannotTell entry.
+
+        .PARAMETER Apps
+        The apps that would be replaced: { AppId; DisplayName }.
+
+        .PARAMETER GroupNames
+        Group name cache, shared between calls so that a long run looks each group up once.
+
+        .PARAMETER AllGroupNames
+        Look up every group name, for a screen that lists the current assignments. Without it, names
+        are looked up only when there is a change to describe.
+
+        .OUTPUTS
+        Compare-PDIntuneReplacementAssignments' result plus Assignments (the rows that were read) and
+        UnreadAppIds (the apps whose assignments could not be read, so that a screen never shows them as
+        "no assignments").
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Apps,
+        [AllowNull()][AllowEmptyCollection()][object[]]$NewGroups,
+        [AllowNull()][object]$AuthContext,
+        [AllowNull()][hashtable]$GroupNames,
+        [switch]$AllGroupNames,
+        [string]$Stage = 'Replace'
+    )
+
+    if ($null -eq $GroupNames) { $GroupNames = @{} }
+
+    # Copies, so that filling in a name never changes the caller's objects.
+    $groups = @()
+    foreach ($group in @($NewGroups)) {
+        if ($null -eq $group) { continue }
+        $id   = [string](Get-PDGraphPropertyValue -Object $group -Name 'Id')
+        $name = [string](Get-PDGraphPropertyValue -Object $group -Name 'DisplayName')
+        $known = $script:PDGraph.BuiltInTargets[$id.Trim().ToLowerInvariant()]
+        if ($null -ne $known) { $name = [string]$known.DisplayName }
+        $groups += [pscustomobject]@{ Id = $id; DisplayName = $name; Intent = [string](Get-PDGraphPropertyValue -Object $group -Name 'Intent') }
+    }
+
+    $rows = @(); $readErrors = @(); $unreadIds = @(); $appCount = 0
+    foreach ($app in @($Apps)) {
+        $appId = [string](Get-PDGraphPropertyValue -Object $app -Name 'AppId')
+        if ([string]::IsNullOrWhiteSpace($appId)) { continue }
+        $appCount++
+        $appName = [string](Get-PDGraphPropertyValue -Object $app -Name 'DisplayName')
+        try {
+            $rows += @(Get-PDIntuneAppAssignments -AppId $appId -AppName $appName -AuthContext $AuthContext -SkipGroupNames -Stage $Stage)
+        } catch {
+            $unreadIds  += $appId
+            $readErrors += ('the assignments of app {0} could not be read: {1}' -f $appId, (Get-PDGraphErrorInfo -ErrorRecord $_).Message)
+        }
+    }
+
+    $compare = @{ Existing = $rows; NewGroups = $groups; ReadErrors = $readErrors; ShowAppId = ($appCount -gt 1) }
+    $review  = Compare-PDIntuneReplacementAssignments @compare
+    if ($AllGroupNames -or $review.BlockingLines.Count -gt 0 -or $review.NoticeLines.Count -gt 0) {
+        Set-PDIntuneGroupNames -Rows $rows -AuthContext $AuthContext -Cache $GroupNames -Stage $Stage
+        Set-PDIntuneGroupNames -Rows $groups -IdProperty 'Id' -NameProperty 'DisplayName' -AuthContext $AuthContext -Cache $GroupNames -Stage $Stage
+        $review = Compare-PDIntuneReplacementAssignments @compare
+    }
+
+    Add-Member -InputObject $review -MemberType NoteProperty -Name 'Assignments' -Value @($rows)
+    Add-Member -InputObject $review -MemberType NoteProperty -Name 'UnreadAppIds' -Value @($unreadIds)
+    return $review
+}
+
+# ---------------------------------------------------------------------------
 # Provisioning: the interactive administrator channel (spec 7.1, 7.2, 7.4)
 # ---------------------------------------------------------------------------
 #
@@ -4476,11 +4939,16 @@ function Get-PDGraphDelegatedCollection {
         The administrator-channel twin of Get-PDGraphCollection: a pagination link is only
         followed when it is an https Graph URL, because the authorization it would carry is an
         administrator's (spec 11.1).
+
+        -RequireValue throws when a page is empty, carries no list, or has a null or nested-list entry
+        (which Get-PDGraphItems would drop or flatten), for callers that must not mistake such an
+        answer for "there are none".
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [string]$Stage = 'Provision',
-        [int]$MaxPages = 200
+        [int]$MaxPages = 200,
+        [switch]$RequireValue
     )
 
     $values = @()
@@ -4500,6 +4968,20 @@ function Get-PDGraphDelegatedCollection {
         }
 
         $page = Invoke-PDGraphDelegatedRequest -Method Get -Uri $target -RetryMode 'Read' -Stage $Stage -Description 'collection page'
+
+        if ($RequireValue) {
+            # Read off the property itself: an empty list handed back by a function becomes $null.
+            $valueMember = $null
+            if ($null -ne $page -and $page -isnot [string]) { $valueMember = $page.PSObject.Properties['value'] }
+            if ($null -eq $valueMember -or $valueMember.Value -isnot [array]) {
+                Stop-PDGraphError -Stage $Stage -Message 'Microsoft Graph answered without a list.'
+            }
+            foreach ($entry in $valueMember.Value) {
+                if ($null -eq $entry -or $entry -is [System.Array]) {
+                    Stop-PDGraphError -Stage $Stage -Message 'Microsoft Graph answered with an empty entry in the list.'
+                }
+            }
+        }
 
         if ($null -eq $page) { break }
 
@@ -4655,7 +5137,419 @@ function Get-PDEntraApplication {
                   Message = "$($found.Count) registrations match, so none was chosen." }
     }
 
-    return @{ Found = $true; App = $found[0]; Ambiguous = $false; Matches = $found; Message = "Found '$($found[0].DisplayName)'." }
+    return @{ Found = $true; App = $found[0]; Ambiguous = $false; Matches = $found; Message = "Found '$(ConvertTo-PDEntraDisplayText -Value $found[0].DisplayName)'." }
+}
+
+# ---------------------------------------------------------------------------
+# Looking at an existing registration before it is given anything
+#
+# The registration is found by its display name, which anyone who can create one may type. So before
+# an existing one is used, the operator is shown who can act as it and what it may already do.
+# Warn, don't block: a coworker's app or a secret made by hand is normal. Reads only, all of them
+# covered by the Application.ReadWrite.All the sign-in already asks for.
+# ---------------------------------------------------------------------------
+
+function ConvertTo-PDEntraDisplayText {
+    <#
+        .SYNOPSIS
+        Text somebody else typed into Entra (names, labels), made safe to show on one line.
+
+        .DESCRIPTION
+        Line breaks, control and invisible formatting characters could forge an extra console or log
+        line, and a double quote could end the quotes it is shown in. The length is limited too.
+    #>
+    param( [AllowNull()][object]$Value, [int]$MaxLength = 80 )
+
+    $text = ((([string]$Value) -replace '\s+', ' ') -replace '\p{C}', '').Replace('"', "'").Trim()
+    if ($text.Length -gt $MaxLength) { $text = $text.Substring(0, $MaxLength).TrimEnd() + '...' }
+    return $text
+}
+
+function Get-PDEntraReadProblem {
+    <# Why a read failed, in a few plain words: the service's text is not repeated. #>
+    param( [AllowNull()][object]$ErrorRecord )
+
+    $status = [int](Get-PDGraphErrorInfo -ErrorRecord $ErrorRecord).Status
+    if ($status -eq 401 -or $status -eq 403) { return "Microsoft Graph refused the read, HTTP $status" }
+    if ($status -gt 0) { return "Microsoft Graph answered HTTP $status" }
+    return 'no usable answer came back'
+}
+
+function Get-PDEntraListValue {
+    <#
+        A list property of a Graph object. Throws when it is absent, not a list, or has a null or
+        nested-list entry, so that a bad answer is never read as "there are none". Wrap the call in @().
+    #>
+    param( [AllowNull()][object]$Object, [Parameter(Mandatory = $true)][string]$Name, [string]$Stage = 'Provision' )
+
+    $member = $null
+    if ($null -ne $Object) { $member = $Object.PSObject.Properties[$Name] }
+    if ($null -eq $member -or $member.Value -isnot [array]) {
+        Stop-PDGraphError -Stage $Stage -Message ("Microsoft Graph answered without '{0}'." -f $Name)
+    }
+    foreach ($entry in $member.Value) {
+        if ($null -eq $entry -or $entry -is [System.Array]) {
+            Stop-PDGraphError -Stage $Stage -Message ("Microsoft Graph answered with an empty entry in '{0}'." -f $Name)
+        }
+    }
+    return $member.Value
+}
+
+function Get-PDEntraCredentialRows {
+    <#
+        The secrets and certificates listed on a registration or its service principal: kind, label and
+        expiry. A secret's value is never in this answer, and its 'hint' (first characters) is not read.
+    #>
+    param( [Parameter(Mandatory = $true)][object]$Source, [string]$Where = '', [string]$Stage = 'Provision' )
+
+    $rows = @()
+    foreach ($kind in @('secret', 'certificate')) {
+        $property = $(if ($kind -eq 'secret') { 'passwordCredentials' } else { 'keyCredentials' })
+        foreach ($entry in @(Get-PDEntraListValue -Object $Source -Name $property -Stage $Stage)) {
+            $label   = [string](Get-PDGraphPropertyValue -Object $entry -Name 'displayName')
+            $expires = ConvertTo-PDGraphExpiryTime -Value (Get-PDGraphPropertyValue -Object $entry -Name 'endDateTime')
+            $when    = 'expires ' + (Format-PDGraphExpiry -ExpiresOn $expires)
+            if ($null -ne $expires -and $expires -le [System.DateTimeOffset]::UtcNow) { $when = 'expired ' + (Format-PDGraphExpiry -ExpiresOn $expires) }
+
+            $shown = ConvertTo-PDEntraDisplayText -Value $label
+            $shown = $(if ($shown) { '"' + $shown + '"' } else { '(no label)' })
+
+            $rows += [pscustomobject]@{
+                Kind    = $kind
+                Labeled = ($kind -eq 'secret') -and (Test-PDGraphSecretLabel -Label $label)
+                Text    = ('{0}, {1}{2}' -f $shown, $when, $Where)
+            }
+        }
+    }
+    return $rows
+}
+
+function Join-PDEntraNames {
+    <# Several names on one line, shortened when there are very many. #>
+    param( [AllowNull()][object[]]$Names, [int]$Max = 15 )
+
+    $all  = @($Names | Select-Object -Unique)
+    $text = (@($all | Select-Object -First $Max) -join ', ')
+    if ($all.Count -gt $Max) { $text += (', and {0} more' -f ($all.Count - $Max)) }
+    return $text
+}
+
+function Join-PDEntraReasons {
+    <# 'a', 'a or b', 'a, b or c'. #>
+    param( [AllowNull()][object[]]$Items )
+
+    $all = @($Items | Select-Object -Unique)
+    if ($all.Count -lt 2) { return [string]$all[0] }
+    return ('{0} or {1}' -f (@($all | Select-Object -First ($all.Count - 1)) -join ', '), $all[-1])
+}
+
+function Get-PDEntraAppReview {
+    <#
+        .SYNOPSIS
+        Reads who can act as an existing registration and what it may already do, and says what needs a
+        closer look before PowerDeploy gives it permissions. Sends GET requests only.
+
+        .DESCRIPTION
+        A read that is refused, fails, or answers without the list that was asked for is reported as
+        "could not be checked" and counts as a reason, never as "there are none". An app without a
+        service principal is different: nothing can be granted to it yet, and that is not a problem.
+
+        The signed-in administrator is recognized only by the sign-in name the session reports, because
+        nothing the sign-in asks for tells its object ID. An owner whose sign-in name Entra does not
+        return is therefore shown by ID and reported as not matched.
+
+        Delegated grants are not read: that needs access the sign-in does not ask for.
+
+        .OUTPUTS
+        ApplicationId, ClientId; Lines (what to show); Reasons (one sentence per warning or failed
+        read); Explanation (what that means and what to do); NeedsChoice (there is at least one reason).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ApplicationId,
+        [AllowNull()][string]$ClientId,
+        [AllowNull()][object]$Session,
+        [AllowNull()][string]$CredentialPath,
+        [string]$Stage = 'Provision'
+    )
+
+    if (-not (Test-PDGraphGuid $ApplicationId)) {
+        Stop-PDGraphError -Stage $Stage -Message 'The application object id is not a GUID, so the application was not reviewed.'
+    }
+
+    $ordinal  = [System.StringComparison]::OrdinalIgnoreCase
+    $id       = ([guid]$ApplicationId).ToString()
+    $appPath  = ([string]$script:PDGraph.ApplicationsPath) + '/' + $id
+    $spsPath  = [string]$script:PDGraph.ServicePrincipalsPath
+    $unread   = 'could not be checked'
+
+    $lines    = @()
+    $reasons  = @()
+    $holders  = @()   # who can act as the app, for the reasons that apply
+    $examples = @()   # when that is normal
+
+    # --- the registration itself: audience, secrets, certificates, requested permissions ----------
+    $app = $null; $problem = $null
+    try {
+        $app = Invoke-PDGraphDelegatedRequest -Method Get -RetryMode 'Read' -Stage $Stage -Description 'review of the application' `
+                    -Uri (New-PDGraphQueryPath -Path $appPath -Query @{ '$select' = 'id,appId,displayName,signInAudience,passwordCredentials,keyCredentials,requiredResourceAccess' })
+        if (-not ([string](Get-PDGraphPropertyValue -Object $app -Name 'id')).Equals($id, $ordinal)) {
+            Stop-PDGraphError -Stage $Stage -Message 'Microsoft Graph did not answer with the application that was asked for.'
+        }
+    } catch { $app = $null; $problem = Get-PDEntraReadProblem $_ }
+
+    $client = Get-PDGraphTrimmedText -Value (Get-PDGraphPropertyValue -Object $app -Name 'appId')
+    if (-not (Test-PDGraphGuid $client)) { $client = Get-PDGraphTrimmedText -Value $ClientId }
+    $lines += ('Application (client) ID: {0}' -f $(if ($client) { $client } else { $unread }))
+
+    # The credential saved on this PC. This is a local file, not a tenant read.
+    $saved = 'no credential is saved for this Windows account yet'
+    if ([System.IO.File]::Exists((Get-PDGraphCredentialPath -Path $CredentialPath))) {
+        try {
+            $stored = Get-PDGraphCredentialMetadata -Path $CredentialPath
+            $saved  = $(if ($client -and ([string]$stored.ClientId).Equals($client, $ordinal)) { "yes, this PC's saved credential is for this app" }
+                        else { "no, this PC's saved credential is for another app (client ID $($stored.ClientId))" })
+        } catch { $saved = "not known, this PC's saved credential could not be read" }
+    }
+    $lines += ('Saved on this PC: {0}' -f $saved)
+
+    $audience = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $app -Name 'signInAudience')
+    if (-not $audience) {
+        $lines   += "Who can sign in to it: $unread"
+        $reasons += ('Who can sign in to it {0} ({1}).' -f $unread, $(if ($problem) { $problem } else { 'no usable answer came back' }))
+    } elseif ($audience.Equals('AzureADMyOrg', [System.StringComparison]::Ordinal)) {
+        $lines += 'Who can sign in to it: this organization only'
+    } else {
+        $lines    += "Who can sign in to it: not limited to this organization ($audience)"
+        $reasons  += "It is not limited to your organization: it also accepts sign-ins from outside it ($audience)."
+        $examples += 'it was set up by hand in Entra'
+    }
+
+    # --- its service principal: extra secrets there, and the ID its grants and owners hang on ------
+    $principalId = $null; $principal = $null; $principalProblem = $null
+    try {
+        if (-not (Test-PDGraphGuid $client)) { Stop-PDGraphError -Stage $Stage -Message 'The client id is not known.' }
+        $found = @(Get-PDGraphDelegatedCollection -RequireValue -Stage $Stage -Path (New-PDGraphQueryPath -Path $spsPath -Query @{
+                    '$filter' = 'appId eq ' + (ConvertTo-PDODataStringLiteral -Value ([guid]$client).ToString())
+                    '$select' = 'id,appId,passwordCredentials,keyCredentials' }))
+        if ($found.Count -gt 1) { Stop-PDGraphError -Stage $Stage -Message 'More than one service principal answered.' }
+        if ($found.Count -eq 1) {
+            $principal   = $found[0]
+            $principalId = [string](Get-PDGraphPropertyValue -Object $principal -Name 'id')
+            if (-not (Test-PDGraphGuid $principalId)) { Stop-PDGraphError -Stage $Stage -Message 'The service principal has no usable id.' }
+            $principalId = ([guid]$principalId).ToString()
+        }
+    } catch { $principalProblem = Get-PDEntraReadProblem $_ }
+
+    # --- owners, of the registration and of its service principal: both can add a secret -----------
+    $owners = @(); $ownerProblem = $null; $principalOwnerProblem = $principalProblem
+    $ownerPaths = @("$appPath/owners")
+    if (-not $principalProblem -and $principalId) { $ownerPaths += "$spsPath/$principalId/owners" }
+    foreach ($ownerPath in $ownerPaths) {
+        try {
+            foreach ($item in @(Get-PDGraphDelegatedCollection -RequireValue -Stage $Stage -Path $ownerPath)) {
+                $ownerId = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $item -Name 'id')
+                if (-not $ownerId) { Stop-PDGraphError -Stage $Stage -Message 'An owner came back without an id.' }
+                if (@($owners | Where-Object { $_.Id.Equals($ownerId, $ordinal) }).Count -eq 0) {
+                    $owners += [pscustomobject]@{
+                        Id      = $ownerId
+                        Type    = [string](Get-PDGraphPropertyValue -Object $item -Name '@odata.type')
+                        Name    = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $item -Name 'displayName')
+                        SignIn  = [string](Get-PDGraphPropertyValue -Object $item -Name 'userPrincipalName')
+                    }
+                }
+            }
+        } catch {
+            if ($ownerPath -eq $ownerPaths[0]) { $ownerProblem = Get-PDEntraReadProblem $_ } else { $principalOwnerProblem = Get-PDEntraReadProblem $_ }
+        }
+    }
+
+    $account = Get-PDGraphTrimmedText -Value (Get-PDGraphPropertyValue -Object $Session -Name 'Account')
+    $isYou   = { param($Owner) return ($account -and $Owner.SignIn -and $Owner.SignIn.Trim().Equals($account, $ordinal)) }
+    $matched = (@($owners | Where-Object { & $isYou $_ }).Count -gt 0)
+
+    $ownerCount = $(if ($owners.Count) { [string]$owners.Count } else { 'none' })
+    if ($ownerProblem -and $owners.Count -eq 0)        { $lines += "Owners: $unread" }
+    elseif ($ownerProblem -or $principalOwnerProblem)  { $lines += "Owners: $ownerCount found, but not all could be checked" }
+    else                                               { $lines += "Owners: $(if ($owners.Count) { $ownerCount } else { 'none listed' })" }
+    if ($ownerProblem)          { $reasons += "Its owners $unread ($ownerProblem)." }
+    if ($principalOwnerProblem) { $reasons += "The owners of its service principal $unread ($principalOwnerProblem)." }
+    if ($ownerProblem -or $principalOwnerProblem) { $holders += 'owns this app' }
+    foreach ($owner in $owners) {
+        $signIn = ConvertTo-PDEntraDisplayText -Value $owner.SignIn
+        $label  = $(if ($owner.Name -and $signIn) { "$($owner.Name) ($signIn, $($owner.Id))" }
+                    elseif ($owner.Name -or $signIn) { "$($owner.Name)$signIn ($($owner.Id))" }
+                    else { $owner.Id })
+        if (& $isYou $owner) { $lines += "     $label - this is you"; continue }
+
+        $lines    += "     $label"
+        $holders  += 'owns this app'
+        $examples += 'a coworker set it up'
+        if ($matched)                                          { $reasons += "It has another owner besides you: $label." }
+        elseif ($owner.Type -eq '#microsoft.graph.servicePrincipal') { $reasons += "It has an owner that is another application: $label." }
+        elseif ($signIn -and $account -and $signIn -notlike '*#EXT#*') { $reasons += "It has an owner who is not the account you signed in with: $label." }
+        else {
+            # No sign-in name, or a guest's: a guest signs in with another name than Entra lists.
+            $reasons += "It has an owner that could not be matched to the account you signed in with, so it may or may not be you: $label."
+        }
+    }
+    if (($owners.Count -gt 0) -and -not $matched) {
+        $lines += ('     None of these could be matched to the account you signed in with ({0}).' -f $(if ($account) { ConvertTo-PDEntraDisplayText -Value $account } else { 'its name is not known' }))
+    }
+
+    # --- secrets and certificates ------------------------------------------------------------------
+    $rows = @(); $rowProblem = $problem
+    if ($null -ne $app) {
+        try { $rows += @(Get-PDEntraCredentialRows -Source $app -Stage $Stage) } catch { $rowProblem = Get-PDEntraReadProblem $_ }
+    }
+    $principalRowProblem = $principalProblem
+    if (-not $principalProblem -and $null -ne $principal) {
+        try { $rows += @(Get-PDEntraCredentialRows -Source $principal -Where ' (on its service principal)' -Stage $Stage) } catch { $principalRowProblem = Get-PDEntraReadProblem $_ }
+    }
+    foreach ($kind in @('secret', 'certificate')) {
+        $some = @($rows | Where-Object { $_.Kind -eq $kind })
+        $name = $(if ($kind -eq 'secret') { 'Secrets' } else { 'Certificates' })
+        $lines += ('{0}: {1}{2}' -f $name, $(if ($some.Count) { $some.Count } elseif ($rowProblem -or $principalRowProblem) { '' } else { 'none' }),
+                                    $(if (-not ($rowProblem -or $principalRowProblem)) { '' } elseif ($some.Count) { ' found, but not all could be checked' } else { $unread }))
+        foreach ($row in $some) { $lines += "     $($row.Text)" }
+    }
+    foreach ($row in $rows) {
+        if ($row.Labeled) { continue }
+        if ($row.Kind -eq 'secret') {
+            $reasons  += "It has a secret that is not labeled as created by PowerDeploy: $($row.Text)."
+            $holders  += 'holds one of its secrets'
+            $examples += 'its secret was created by hand'
+        } else {
+            $reasons  += "It has a certificate, and PowerDeploy only uses secrets: $($row.Text)."
+            $holders  += 'holds one of its certificates'
+            $examples += 'another tool also uses it'
+        }
+    }
+    if ($rowProblem)          { $reasons += "Its secrets and certificates $unread ($rowProblem)." }
+    if ($principalRowProblem) { $reasons += "The secrets and certificates on its service principal $unread ($principalRowProblem)." }
+    if ($rowProblem -or $principalRowProblem) { $holders += 'holds one of its secrets' }
+
+    # --- federated credentials: an outside identity that can act as the app without any secret ------
+    try {
+        $federated = @(Get-PDGraphDelegatedCollection -RequireValue -Stage $Stage -Path "$appPath/federatedIdentityCredentials")
+        $lines += ('Federated credentials: {0}' -f $(if ($federated.Count) { $federated.Count } else { 'none' }))
+        foreach ($entry in $federated) {
+            $subject = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $entry -Name 'subject')
+            $issuer  = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $entry -Name 'issuer')
+            # Instead of one subject it can have a rule that matches many.
+            $rule    = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object (Get-PDGraphPropertyValue -Object $entry -Name 'claimsMatchingExpression') -Name 'value')
+            $subject = $(if ($subject) { $subject } elseif ($rule) { "every identity where $rule" } else { 'an identity that is not named' })
+            $text = ('"{0}", for {1}, from {2}' -f (ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $entry -Name 'name')), $subject, $(if ($issuer) { $issuer } else { 'an issuer that is not named' }))
+            $lines    += "     $text"
+            $reasons  += "It has a federated credential, which lets an outside identity act as it without a secret: $text."
+            $holders  += 'controls that outside identity'
+            $examples += 'another tool also uses it'
+        }
+    } catch {
+        $lines    += "Federated credentials: $unread"
+        $reasons  += ('Its federated credentials {0} ({1}).' -f $unread, (Get-PDEntraReadProblem $_))
+    }
+
+    # --- permissions beyond the required ones --------------------------------------------------------
+    # Names and the required IDs come from this tenant's Microsoft Graph service principal.
+    $graphAppId = [string]$script:PDGraph.GraphServiceAppId
+    $graphId = $null; $names = @{}; $required = @{}; $namesProblem = $null
+    try {
+        $graph = @(Get-PDGraphDelegatedCollection -RequireValue -Stage $Stage -Path (New-PDGraphQueryPath -Path $spsPath -Query @{
+                    '$filter' = 'appId eq ' + (ConvertTo-PDODataStringLiteral -Value $graphAppId)
+                    '$select' = 'id,appId,appRoles,oauth2PermissionScopes' }))
+        if ($graph.Count -ne 1) { Stop-PDGraphError -Stage $Stage -Message 'The Microsoft Graph service principal was not found.' }
+        $graphId  = [string](Get-PDGraphPropertyValue -Object $graph[0] -Name 'id')
+        $appRoles = @(Get-PDEntraListValue -Object $graph[0] -Name 'appRoles' -Stage $Stage)
+        foreach ($role in $appRoles) { $names['Role ' + [string]$role.id] = [string]$role.value }
+        foreach ($scope in @(Get-PDEntraListValue -Object $graph[0] -Name 'oauth2PermissionScopes' -Stage $Stage)) { $names['Scope ' + [string]$scope.id] = [string]$scope.value }
+        $resolved = Resolve-PDEntraApplicationRole -AppRoles $appRoles -RequiredRoles @($script:PDGraph.RequiredAppRoles)
+        foreach ($name in @($resolved.RoleIds.Keys)) { $required[[string]$resolved.RoleIds[$name]] = $name }
+        if ((-not (Test-PDGraphGuid $graphId)) -or ($required.Count -eq 0)) { Stop-PDGraphError -Stage $Stage -Message 'The Microsoft Graph permissions were not listed.' }
+    } catch { $namesProblem = Get-PDEntraReadProblem $_ }
+
+    $describe = {
+        param($Type, $PermissionId, $Resource, $OnGraph)
+        $shown = ConvertTo-PDEntraDisplayText -Value $PermissionId
+        if ($OnGraph -and $names["$Type $PermissionId"]) { $shown = ConvertTo-PDEntraDisplayText -Value $names["$Type $PermissionId"] }
+        elseif (-not $OnGraph) { $shown = "$shown on $(ConvertTo-PDEntraDisplayText -Value $Resource)" }
+        if ($Type -eq 'Scope') { $shown += ' (delegated)' }
+        return $shown
+    }
+
+    $asked = @(); $askedProblem = $problem
+    if ($null -ne $app) {
+        try {
+            foreach ($resource in @(Get-PDEntraListValue -Object $app -Name 'requiredResourceAccess' -Stage $Stage)) {
+                $resourceAppId = [string](Get-PDGraphPropertyValue -Object $resource -Name 'resourceAppId')
+                $onGraph       = $resourceAppId.Trim().Equals($graphAppId, $ordinal)
+                foreach ($access in @(Get-PDEntraListValue -Object $resource -Name 'resourceAccess' -Stage $Stage)) {
+                    $accessId = ([string](Get-PDGraphPropertyValue -Object $access -Name 'id')).Trim()
+                    $type     = [string](Get-PDGraphPropertyValue -Object $access -Name 'type')
+                    if ($onGraph -and ($type -eq 'Role') -and $required.ContainsKey($accessId)) { continue }
+                    $asked += (& $describe $type $accessId "application $resourceAppId" $onGraph)
+                }
+            }
+        } catch { $askedProblem = Get-PDEntraReadProblem $_ }
+    }
+
+    $granted = @(); $grantProblem = $principalProblem; $grantedRequired = @()
+    if (-not $principalProblem -and $principalId) {
+        try {
+            foreach ($grant in @(Get-PDGraphDelegatedCollection -RequireValue -Stage $Stage -Path (New-PDGraphQueryPath -Path "$spsPath/$principalId/appRoleAssignments" -Query @{
+                                    '$select' = 'id,appRoleId,principalId,resourceId,resourceDisplayName' }))) {
+                $roleId     = ([string](Get-PDGraphPropertyValue -Object $grant -Name 'appRoleId')).Trim()
+                $resourceId = ([string](Get-PDGraphPropertyValue -Object $grant -Name 'resourceId')).Trim()
+                $onGraph    = $graphId -and $resourceId.Equals($graphId, $ordinal)
+                if ($onGraph -and $required.ContainsKey($roleId)) { $grantedRequired += [string]$required[$roleId]; continue }
+                $resourceName = ConvertTo-PDEntraDisplayText -Value (Get-PDGraphPropertyValue -Object $grant -Name 'resourceDisplayName')
+                $granted += (& $describe 'Role' $roleId "$resourceName ($resourceId)" $onGraph)
+            }
+        } catch { $grantProblem = Get-PDEntraReadProblem $_ }
+    }
+
+    if ($namesProblem) {
+        # Without the names and the required IDs, "beyond the required ones" cannot be told.
+        $lines    += "Permissions beyond the ones PowerDeploy needs: $unread"
+        $reasons  += "Which of its permissions go beyond the ones PowerDeploy needs $unread ($namesProblem)."
+        if ($granted.Count -gt 0) { $reasons += "It already has these permissions: $(Join-PDEntraNames -Names $granted)." }
+    } else {
+        $lines += ('Permissions it asks for beyond the ones PowerDeploy needs: {0}' -f $(if ($askedProblem) { $unread } elseif ($asked.Count) { Join-PDEntraNames -Names $asked } else { 'none' }))
+        $lines += ('Permissions it already has beyond the ones PowerDeploy needs: {0}' -f $(if ($grantProblem) { $unread } elseif ($granted.Count) { Join-PDEntraNames -Names $granted } else { 'none' }))
+        if ($asked.Count -gt 0)   { $reasons += "It asks for permissions PowerDeploy does not need: $(Join-PDEntraNames -Names $asked)." }
+        if ($granted.Count -gt 0) { $reasons += "It already has permissions PowerDeploy does not need: $(Join-PDEntraNames -Names $granted)." }
+        if (($asked.Count + $granted.Count) -gt 0) { $examples += 'another tool also uses it' }
+    }
+    if ($askedProblem) { $reasons += "The permissions it asks for $unread ($askedProblem)." }
+    if ($grantProblem) { $reasons += "The permissions it already has $unread ($grantProblem), so it may already have more than PowerDeploy needs." }
+
+    # --- what that means ------------------------------------------------------------------------------
+    $explanation = @()
+    if ($reasons.Count -gt 0) {
+        if ($holders.Count -eq 0) { $holders = @('controls this app') }
+        $intune = @()
+        if ($grantedRequired -contains 'DeviceManagementApps.ReadWrite.All')    { $intune += 'apps' }
+        if ($grantedRequired -contains 'DeviceManagementScripts.ReadWrite.All') { $intune += 'scripts' }
+
+        $power = 'If you continue, PowerDeploy gives it permission to manage your Intune apps and scripts, so they could install software on your devices.'
+        if ($intune.Count -gt 0) {
+            $power = ('It already has permission to manage your Intune {0}, so they could install software on your devices. Going back does not take that permission away.' -f ($intune -join ' and '))
+        }
+        $explanation += ('Anyone who {0} can act as it. {1}' -f (Join-PDEntraReasons -Items $holders), $power)
+        if ($examples.Count -gt 0) { $explanation += ('This can be normal, for example if {0}.' -f (Join-PDEntraReasons -Items $examples)) }
+        if (@($reasons | Where-Object { $_.Contains($unread) }).Count -gt 0) {
+            $explanation += 'What could not be checked may be fine: going back and running this option again repeats the check.'
+        }
+        $explanation += 'If you do not recognize it, check with your team before using it.'
+    }
+
+    return [pscustomobject]@{
+        ApplicationId = $id
+        ClientId      = $client
+        Lines         = @($lines)
+        Reasons       = @($reasons)
+        Explanation   = @($explanation)
+        NeedsChoice   = ($reasons.Count -gt 0)
+    }
 }
 
 function Ensure-PDEntraApplication {
@@ -4667,17 +5561,31 @@ function Ensure-PDEntraApplication {
         .DESCRIPTION
         Spec 7.2 steps 1 and 2. Never deletes, never renames, and never guesses between two
         same-named applications: it answers NeedsSelection with the candidate ids and waits.
+
+        -CreateNew is for an operator who looked at the existing registration and does not want it: no
+        name search, always a new registration with the same name, and the existing one is not touched.
+        It cannot be combined with -ApplicationId or -Selection, which mean "use that one".
+
+        -RefuseExisting is for a caller that already looked, found none and told the operator so. One that
+        the name search finds now was never reviewed, so it is refused before any write.
     #>
     param(
         [AllowNull()][string]$ApplicationId,
         [AllowNull()][string]$DisplayName,
         [AllowNull()][scriptblock]$Selection,
+        [switch]$CreateNew,
+        [switch]$RefuseExisting,
         [switch]$DryRun,
         [string]$Stage = 'Provision'
     )
 
     $name = Get-PDGraphTrimmedText -Value $DisplayName
     if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$script:PDGraph.AppDisplayName }
+
+    if (($CreateNew -or $RefuseExisting) -and ((-not [string]::IsNullOrWhiteSpace($ApplicationId)) -or ($null -ne $Selection))) {
+        return @{ Success = $false; Reason = 'ConflictingRequest'; Created = $false; App = $null; Candidates = @()
+                  Message = 'Creating a new application and using an existing one were both asked for, so nothing was done.' }
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($ApplicationId)) {
         $looked = Get-PDEntraApplication -ApplicationId $ApplicationId -Stage $Stage
@@ -4688,10 +5596,16 @@ function Ensure-PDEntraApplication {
         }
         return @{ Success = $true; Reason = 'Existing'; Created = $false; App = $looked.App; Candidates = @()
                     ApplicationId = $looked.App.ApplicationId; ClientId = $looked.App.ClientId; DisplayName = $looked.App.DisplayName
-                    Message = "Using the stored application '$($looked.App.DisplayName)' ($($looked.App.ApplicationId)) in this tenant." }
+                    Message = "Using the application '$(ConvertTo-PDEntraDisplayText -Value $looked.App.DisplayName)' ($($looked.App.ApplicationId)) in this tenant." }
     }
 
-    $found = Find-PDEntraUploadApp -DisplayName $name -Stage $Stage
+    $found = @{ Apps = @(); Found = $false; Multiple = $false }
+    if (-not $CreateNew) { $found = Find-PDEntraUploadApp -DisplayName $name -Stage $Stage }
+
+    if ($RefuseExisting -and $found.Found) {
+        return @{ Success = $false; Reason = 'AppearedSinceReview'; Created = $false; App = $null; Candidates = @($found.Apps)
+                  Message = "An app registration named '$name' has appeared since the first look. It was not used, and nothing was changed. Run this option again to review it." }
+    }
 
     if ($found.Multiple) {
         if ($null -eq $Selection) {
@@ -4714,7 +5628,7 @@ function Ensure-PDEntraApplication {
 
         return @{ Success = $true; Reason = 'Selected'; Created = $false; App = $picked; Candidates = @()
                     ApplicationId = $picked.ApplicationId; ClientId = $picked.ClientId; DisplayName = $picked.DisplayName
-                    Message = "Using the application '$($picked.DisplayName)' ($($picked.ApplicationId)) you selected." }
+                    Message = "Using the application '$(ConvertTo-PDEntraDisplayText -Value $picked.DisplayName)' ($($picked.ApplicationId)) you selected." }
     }
 
     if ($found.Found) {
@@ -4725,8 +5639,9 @@ function Ensure-PDEntraApplication {
     }
 
     if ($DryRun) {
+        $why = $(if ($CreateNew) { "A new application named '$name' was asked for" } else { "No application named '$name' exists" })
         return @{ Success = $true; Reason = 'DryRun'; Created = $false; App = $null; Candidates = @()
-                  Message = "No application named '$name' exists; a dry run does not create it." }
+                  Message = "$why; a dry run does not create it." }
     }
 
     $created = $null
@@ -4798,7 +5713,7 @@ function Get-PDGraphServicePrincipal {
         return @{ Found = $false; Principal = $null; Ambiguous = $true; Matches = $found; Message = "$($found.Count) service principals share that application id, so none was used." }
     }
 
-    return @{ Found = $true; Principal = $found[0]; Ambiguous = $false; Matches = $found; Message = "Found service principal '$($found[0].DisplayName)'." }
+    return @{ Found = $true; Principal = $found[0]; Ambiguous = $false; Matches = $found; Message = "Found service principal '$(ConvertTo-PDEntraDisplayText -Value $found[0].DisplayName)'." }
 }
 
 function Ensure-PDServicePrincipal {
@@ -5166,6 +6081,25 @@ function New-PDGraphSecretLabel {
     $date = $when.ToUniversalTime().ToString([string]$script:PDGraph.SecretLabelDateFormat, [System.Globalization.CultureInfo]::InvariantCulture)
 
     return ('{0}@{1} {2}' -f $who, $where, $date)
+}
+
+function Test-PDGraphSecretLabel {
+    <#
+        .SYNOPSIS
+        Does this text have the shape New-PDGraphSecretLabel gives: <user>@<computer> <date>?
+
+        .DESCRIPTION
+        A label is only text that anyone can type, so this says how a secret is labeled and nothing
+        about who created it.
+    #>
+    param( [AllowNull()][string]$Label )
+
+    $shape = [regex]::Match([string]$Label, '\A[^@"\p{C}]{1,64}@[^\s@"\p{C}]{1,63} (?<date>[0-9-]+)\z')
+    if (-not $shape.Success) { return $false }
+
+    $date = [DateTime]::MinValue
+    return [DateTime]::TryParseExact($shape.Groups['date'].Value, [string]$script:PDGraph.SecretLabelDateFormat,
+                [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$date)
 }
 
 function Add-PDAppSecret {
@@ -6070,7 +7004,7 @@ function Start-PDGraphSecretRotation {
     $newExpiry = Format-PDGraphExpiry -ExpiresOn $created.ExpiresOn
     $oldKeyId  = Get-PDGraphTrimmedText -Value ([string]$old.SecretKeyId)
 
-    $appName = Get-PDGraphTrimmedText -Value ([string]$looked.App.DisplayName)
+    $appName = ConvertTo-PDEntraDisplayText -Value $looked.App.DisplayName
     if ([string]::IsNullOrWhiteSpace($appName)) { $appName = [string]$script:PDGraph.AppDisplayName }
     $portalPath = ("the Entra admin center > App registrations > {0} > Certificates & secrets" -f $appName)
 
@@ -6268,10 +7202,19 @@ function Start-PDGraphUploadProvisioning {
 
         Prompting belongs to the menu: when several registrations share the name, this answers
         NeedsSelection with the candidate ids, and the caller re-runs it with -ApplicationId.
+        -CreateNew makes a new registration even when one with that name exists, and leaves that one
+        alone. -RefuseExisting stops before any write when one with that name exists after all. Both are
+        refused together with -ApplicationId or -Selection (see Ensure-PDEntraApplication).
+
+        -CreatedApp is a hashtable of the caller's that receives ApplicationId and ClientId as soon as a
+        new registration exists, so they are known even when a later step throws.
     #>
     param(
         [Parameter(Mandatory = $true)][AllowNull()][object]$Session,
         [AllowNull()][string]$ApplicationId,
+        [switch]$CreateNew,
+        [switch]$RefuseExisting,
+        [AllowNull()][hashtable]$CreatedApp,
         [int]$SecretLifetimeDays = 0,
         [AllowNull()][string]$CredentialPath,
         [AllowNull()][string]$Label,
@@ -6332,7 +7275,7 @@ function Start-PDGraphUploadProvisioning {
     }
 
     # --- 1 and 2. the registration --------------------------------------------------------
-    $application = Ensure-PDEntraApplication -ApplicationId $ApplicationId -Selection $Selection -DryRun:$DryRun -Stage $Stage
+    $application = Ensure-PDEntraApplication -ApplicationId $ApplicationId -CreateNew:$CreateNew -RefuseExisting:$RefuseExisting -Selection $Selection -DryRun:$DryRun -Stage $Stage
     & $addStep 'Application' $application.Success $application.Message
 
     if (-not $application.Success) {
@@ -6347,6 +7290,10 @@ function Start-PDGraphUploadProvisioning {
 
     $answer.ApplicationId = [string]$application.ApplicationId
     $answer.ClientId      = [string]$application.ClientId
+    if ($null -ne $CreatedApp -and $application.Created) {
+        $CreatedApp['ApplicationId'] = $answer.ApplicationId
+        $CreatedApp['ClientId']      = $answer.ClientId
+    }
 
     # --- 3. its service principal ---------------------------------------------------------
     $principal = Ensure-PDServicePrincipal -ClientId $application.ClientId -DryRun:$DryRun -Stage $Stage

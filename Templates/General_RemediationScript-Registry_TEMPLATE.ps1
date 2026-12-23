@@ -53,11 +53,99 @@ $RegEditScriptPath = "$LocalRepoPath\Configurators\Configure-Registry.ps1"
 ## Functions ##
 ###############
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 function Write-Log {
     param(
         [string]$Message,
         [string]$Level = "INFO"
     )
+    $Message = Protect-PDLogText -Text $Message
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $logEntry = "[$timestamp] [$Level] $Message"
     
@@ -188,6 +276,32 @@ function Test-PathSyntaxValidity {
 
 }
 
+Function Get-EntryLabel {
+
+    # Names one entry of RegistryChanges for the log, without its value: KeyPath\ValueName
+
+    Param([string]$Entry)
+
+    $keyMatch = [regex]::Match($Entry, '-KeyPath\s+"((?:[^"]|"")*)"')
+    $nameMatch = [regex]::Match($Entry, '-ValueName\s+"((?:[^"]|"")*)"')
+    if (-not ($keyMatch.Success -and $nameMatch.Success)) { return '(an entry whose KeyPath and ValueName could not be read)' }
+    return (Protect-PDLogText -Text "$($keyMatch.Groups[1].Value)\$($nameMatch.Groups[1].Value)")
+}
+
+Function Get-ReadValueText {
+
+    # What the log may say about the value read from the registry: the value itself, or for a secret
+    # only how it compares to the expected value.
+
+    Param([string]$Name, [string]$Expected, [string]$Actual)
+
+    if (-not (Test-PDSecretName -Name $Name)) { return (Get-PDLogValue -Name $Name -Value $Actual) }
+    if ([string]::IsNullOrWhiteSpace($Actual)) { return 'blank' }
+    if (@('KeyPath exists, but ValueName does not exist', 'KeyPath exists, but could not read value', 'KeyPath does not exist') -contains $Actual) { return 'missing' }
+    if ($Actual -eq $Expected) { return 'matches the expected value' }
+    return 'differs from the expected value'
+}
+
 Function CheckReg {
 
     Write-Log "SCRIPT: $ThisFileName | FUNCTION: CheckReg | START | Attemping to call reg read script"
@@ -203,12 +317,12 @@ Function CheckReg {
 
     }
 
-    Write-Log "SCRIPT: $ThisFileName | Value read from registry: $EndValue"
-    Write-Log "SCRIPT: $ThisFileName | Target Value to match: $Value"
+    Write-Log "SCRIPT: $ThisFileName | Value read from registry: $(Get-ReadValueText -Name $ValueName -Expected $Value -Actual $EndValue)"
+    Write-Log "SCRIPT: $ThisFileName | Target Value to match: $(Get-PDLogValue -Name $ValueName -Value $Value)"
 
     if(($EndValue -eq $Value) -or (([string]::IsNullOrEmpty($Value)) -and ([string]::IsNullOrEmpty($EndValue)))) {
 
-        Write-Log "SCRIPT: $ThisFileName | Registry values match for: $line" "SUCCESS"
+        Write-Log "SCRIPT: $ThisFileName | Registry values match for: $(Get-EntryLabel $line)" "SUCCESS"
         # Exit 0
 
     } elseif(($EndValue -eq "KeyPath exists, but could not read value" -or $EndValue -eq "KeyPath does not exist")) {
@@ -218,7 +332,7 @@ Function CheckReg {
 
     } else {
 
-        Write-Log "SCRIPT: $ThisFileName | END | Local Registry Values do not match to $Line!" "WARNING"
+        Write-Log "SCRIPT: $ThisFileName | END | Local Registry Values do not match to $(Get-EntryLabel $line)!" "WARNING"
         Exit 1
 
     }
@@ -259,7 +373,8 @@ Try{
     Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Is Script User admin? $isAdmin"
 
 } Catch {
-    Write-Error "Could not collect user context info. Error: $_"
+    # Write-Host, not Write-Error: Write-Error also prints the line that called this script, and that line holds the values
+    Write-Host "ERROR: Could not collect user context info. Error: $(Protect-PDLogText -Text $_)" -ForegroundColor Red
     Exit 1
 }
 
@@ -268,7 +383,7 @@ Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Formatting input string into an array. 
 Try{ 
 
     Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Current value of RegistryChanges:"
-    Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $RegistryChanges"
+    Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $(Get-PDLogValue -Name 'RegistryChanges' -Value $RegistryChanges)"
 
     # Split on commas that are NOT inside quotes
     #Write-Log "Split on commas that are NOT inside quotes"
@@ -280,8 +395,8 @@ Try{
     Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Split on commas that are NOT inside brackets"
     $TotalRegistryChangesArray = $RegistryChanges -split '(?<=\])\s*,\s*(?=\[)'
 
-    Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Current value of TotalRegistryChangesArray:"
-    write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $TotalRegistryChangesArray"
+    Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Entries in TotalRegistryChangesArray:"
+    foreach ($entry in $TotalRegistryChangesArray) { Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $(Get-EntryLabel $entry)" }
 
 
     # Take out the brackets
@@ -304,13 +419,14 @@ Try{
 
     $TotalRegistryChangesArray = $cleaned
 
-    Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Current value of TotalRegistryChangesArray:"
-    Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $TotalRegistryChangesArray"
+    Write-host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX Entries in TotalRegistryChangesArray:"
+    foreach ($entry in $TotalRegistryChangesArray) { Write-Host "XXXXXXXXXXXXXXXXXXXXXXXXXXXX $(Get-EntryLabel $entry)" }
 
 
 } catch {
 
-    Write-Error "Could not format registry change string into array: $_"
+    # Only the kind of error: its message can repeat the values
+    Write-Host "ERROR: Could not format registry change string into array: $($_.Exception.GetType().Name)" -ForegroundColor Red
     Exit 1
 }
 
@@ -323,7 +439,7 @@ Write-Log "Requested Function: $Function"
 Write-Log ""
 Write-Log "Registry Changes:"
 Write-Log ""
-Foreach($line in $TotalRegistryChangesArray) {Write-Log "   $Line"; Write-Log ""}
+Foreach($line in $TotalRegistryChangesArray) {Write-Log "   $(Get-EntryLabel $line)"; Write-Log ""}
 Write-Log "========================================================"
 Write-Log ""
 
@@ -362,7 +478,7 @@ if ($RegistryChanges -ne "" -and $RegistryChanges -ne $null){
 
         Write-log "   ValueName: $ValueName"
 
-        Write-log "   Value: $Value"
+        Write-log "   Value: $(Get-PDLogValue -Name $ValueName -Value $Value)"
 
         Write-Log "   ValueType: $ValueType"
         Write-Log ""
@@ -395,11 +511,14 @@ if ($RegistryChanges -ne "" -and $RegistryChanges -ne $null){
             } catch {
 
 
-                Write-Log "SCRIPT: $ThisFileName | Failed to run the registry modification script. Error: $_" "ERROR"
+                # An error message can repeat the value it was given, so for a secret only the kind of error is shown
+                $ErrorText = "$_"
+                if (Test-PDSecretName -Name $ValueName) { $ErrorText = $_.Exception.GetType().Name }
+                Write-Log "SCRIPT: $ThisFileName | Failed to run the registry modification script. Error: $ErrorText" "ERROR"
 
-                Write-Log "SCRIPT: $ThisFileName | Attempted command: $RegEditScriptPath -KeyPath $KeyPath -ValueName $ValueName -ValueType $ValueType -Value $Value -WorkingDirectory $WorkingDirectory -Function 'Modify' -AlsoLockDown $AlsoLockDown" "ERROR"
+                Write-Log "SCRIPT: $ThisFileName | Attempted command: $RegEditScriptPath -KeyPath $KeyPath -ValueName $ValueName -ValueType $ValueType -Value $(Get-PDLogValue -Name $ValueName -Value $Value) -WorkingDirectory $WorkingDirectory -Function 'Modify' -AlsoLockDown $AlsoLockDown" "ERROR"
 
-                Write-Log "SCRIPT: $ThisFileName | END | Failed to write these values to the registry: $line" "ERROR"
+                Write-Log "SCRIPT: $ThisFileName | END | Failed to write these values to the registry: $(Get-EntryLabel $line)" "ERROR"
 
 
                 Exit 1

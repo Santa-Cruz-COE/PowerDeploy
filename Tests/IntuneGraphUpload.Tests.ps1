@@ -222,6 +222,7 @@ Add-TestCase 'M2-01b' 'Every documented entry point is defined after import' {
                             'Get-PDGraphUploadMaaGuidance', 'Get-PDGraphSecretRenewalNeed',
                             'Format-PDGraphExpiry', 'Format-PDGraphTimeRemaining', 'ConvertTo-PDGraphExpiryTime',
                             'Find-PDEntraUploadApp', 'Ensure-PDEntraApplication',
+                            'Get-PDEntraAppReview', 'Test-PDGraphSecretLabel',
                             'Ensure-PDServicePrincipal', 'Ensure-PDAppRoleAssignments',
                             'Add-PDAppSecret', 'Remove-PDAppSecret', 'Get-PDEntraAppSecretKey',
                             'New-PDGraphSecretLabel', 'Wait-PDGraphUploadSecretReady',
@@ -4251,6 +4252,7 @@ Add-TestCase 'M5-02' 'the provisioning menu offers exactly the spec 7.2 options 
     foreach ($helper in @('Show-GraphUploadMenu', 'Show-GraphUploadError', 'Read-GraphUploadYesNo', 'Read-GraphUploadTenantId',
                           'Read-GraphUploadSecretLifetime', 'Connect-GraphUploadAdminSession', 'Show-GraphUploadSteps',
                           'Show-GraphUploadCredentialState', 'Invoke-GraphUploadProvisionApplication',
+                          'Show-GraphUploadAppReview', 'Read-GraphUploadAppChoice',
                           'Invoke-GraphUploadEnterCredential', 'Invoke-GraphUploadTestConnection',
                           'Invoke-GraphUploadRotateSecret', 'Show-GraphUploadMaaInstructions',
                           'Invoke-GraphUploadRemoveCredential')) {

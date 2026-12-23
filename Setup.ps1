@@ -478,6 +478,93 @@ function Test-PathSyntaxValidity {
 
 }
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 function Write-Log {
     param(
         [string]$Message,
@@ -485,6 +572,10 @@ function Write-Log {
         # Write to the log file only. Used by Write-LogBlock, which shows the text on screen itself.
         [switch]$LogOnly
     )
+
+    $Message = Protect-PDLogText -Text $Message
+    # The organization's token is known here, so it is also hidden wherever it stands on its own
+    if ("$CustomRepoToken".Trim().Length -ge 8) { $Message = $Message.Replace("$CustomRepoToken".Trim(), '***') }
 
     # Ensure log directory exists
     $logDir = Split-Path $LogPath -Parent
@@ -1796,6 +1887,10 @@ Function Printer--InTune-BulkCreate {
             if (([int]("0" + $Result.StorageRenewals) -gt 0) -or ([int]("0" + $Result.StorageWaits) -gt 0)) { $Detail += " [storage: $($Result.StorageRenewals) renewal(s), $($Result.StorageWaits) wait(s)]" }
             if ($Result.Result -ne 'Created' -and $Result.Result -ne 'Overridden' -and $Result.Error) { $Detail += ": $($Result.Error)" }
             Write-Log ("[{0}/{1}] {2} ... {3}{4}" -f $Index, $Total, $Result.IntuneDisplayName, $Result.Result, $Detail) $Level
+            if ($Result.AssignmentChanges) {
+                Write-Log ("     {0} is not assigned like the app it replaces:" -f $Result.PrinterName) 'WARNING'
+                foreach ($Change in ($Result.AssignmentChanges -split ' \| ')) { Write-Log "          $Change" 'WARNING' }
+            }
         } `
         -Log { param($Message, $Level) Write-Log $Message $Level -LogOnly })
 
@@ -1819,6 +1914,12 @@ Function Printer--InTune-BulkCreate {
         Write-Log ""
         Write-Log "To retry the failed printers, run this again and choose 'Use a pre-existing sheet'; this run is offered at the top of the list."
         Write-Log "An old app that could not be removed can be deleted with Printer--InTune-BulkDelete."
+    }
+    $ChangedRows = @($Results | Where-Object { $_.AssignmentChanges })
+    if ($ChangedRows.Count -gt 0) {
+        Write-Log ""
+        Write-Log ("{0} printer(s) are not assigned like the app they replaced (column AssignmentChanges in the results):" -f $ChangedRows.Count) 'WARNING'
+        foreach ($Row in $ChangedRows) { Write-Log ("     {0}: {1}" -f $Row.PrinterName, $Row.AssignmentChanges) 'WARNING' }
     }
     Write-Log ""
     Write-Log "Results (one row per printer):"
@@ -2636,7 +2737,7 @@ Function WindowsApp--InTune-Setup{
     #$ReturnHash2
     foreach ($key in $ReturnHash2.Keys) {
         $value = $ReturnHash2[$key]
-        Write-Log "   $key : $value" "INFO2"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
     }    
 
     # Turn the returned hashtable into variables
@@ -2644,14 +2745,14 @@ Function WindowsApp--InTune-Setup{
     foreach ($key in $ReturnHash2.Keys) {
 
         $value = $ReturnHash2[$key]
-        Write-Log "   $key : $value" "INFO2"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
 
 
         Set-Variable -Name $key -Value $value -Scope Local
 
         # Write-Log "Should be: $key = $($ReturnHash[$key])"
         $targetValue = Get-Variable -Name $key -Scope Local
-        Write-Log "Ended up as: $key = $($targetValue.Value)" "INFO2"
+        Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)" "INFO2"
 
     }
     #>
@@ -2675,18 +2776,18 @@ Function WindowsApp--InTune-Setup{
 
     Write-Log "Values retrieved:" "INFO2"
     foreach ($key in $installResult.Keys) {
-        Write-Log "   $key : $($installResult[$key])" "INFO2"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $installResult[$key])" "INFO2"
     }
 
     Write-Log "Setting values as local variables..." "INFO2"
     foreach ($key in $installResult.Keys) {
         $value = $installResult[$key]
-        Write-Log "   $key : $value" "INFO2"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
 
         Set-Variable -Name $key -Value $value -Scope Local
 
         $targetValue = Get-Variable -Name $key -Scope Local
-        Write-Log "Ended up as: $key = $($targetValue.Value)" "INFO2"
+        Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)" "INFO2"
     }
 
 
@@ -2778,7 +2879,7 @@ Function WindowsApp--InTune-Setup{
     foreach ($key in $ReturnHash3.Keys) {
 
         $value = $ReturnHash3[$key]
-        Write-Log "   $key : $value" "INFO2"
+        Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
 
     }    
 
@@ -2787,7 +2888,7 @@ Function WindowsApp--InTune-Setup{
         Set-Variable -Name $key -Value $ReturnHash3[$key] -Scope Local
         # Write-Log "Should be: $key = $($ReturnHash[$key])"
         $targetValue = Get-Variable -Name $key -Scope Local
-        Write-Log "Ended up as: $key = $($targetValue.Value)" "INFO2"
+        Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)" "INFO2"
 
 
     }
@@ -3100,6 +3201,127 @@ Function WindowsApp--InTune-Setup{
 
 }
 
+# PD-SIGCHECK-BEGIN
+# Checks who signed a downloaded program before it is started. This block is the same in every script that
+# has it; Tests\InstallerSignature.Tests.ps1 checks that.
+
+Function Get-PDSubjectValue {
+
+    # Returns the values of one attribute (such as CN or O) of a certificate subject, as Windows writes it:
+    #   CN=Some Name, OU=Unit, O="Example, Inc.", C=US
+    # Parts are separated by a comma, or by a plus sign when they belong together. A value that holds one of
+    # those characters is in double quotes, and a double quote inside it is written twice. A backslash is an
+    # ordinary character. Returns nothing for a subject that is not written this way from start to end.
+
+    Param([AllowNull()][string]$Subject, [string]$Attribute)
+
+    if ([string]::IsNullOrEmpty($Subject)) { return }
+    $parts = [regex]::Match($Subject, '\A(?:(?<name>(?>[^=,+;"]+))=(?<value>(?>\s*"(?:[^"]|"")*"\s*|[^=,+;"]*))(?:[,+;]|\z))+\z')
+    if (-not $parts.Success) { return }
+    for ($i = 0; $i -lt $parts.Groups['name'].Captures.Count; $i++) {
+        if ($parts.Groups['name'].Captures[$i].Value.Trim() -ne $Attribute) { continue }
+        $text = $parts.Groups['value'].Captures[$i].Value.Trim()
+        if ($text.StartsWith('"')) { $text = $text.Substring(1, $text.Length - 2).Replace('""', '"') }
+        $text
+    }
+}
+
+Function Test-PDInstallerSignature {
+
+    # Checks the Authenticode signature of the file at $Path. The expected signer is given as the exact name
+    # (CN) or the exact organization (O) of the signer certificate. Never throws, never changes the file.
+    # Returns Status, Signer, Message (a sentence for the log) and Result, which is one of:
+    #   Trusted     the signature is valid and the signer is the expected one
+    #   Rejected    the file is not signed, was changed after it was signed, has no signer certificate (an error
+    #               page saved as an .exe, for example), or is missing or unreadable
+    #   Unverified  there is a signer certificate, but it is another signer or Windows could not confirm the
+    #               signature (for example because the root certificate is not on the device)
+    # Only Trusted means that the file is what was expected. The caller decides what to do about Unverified.
+
+    Param([AllowNull()][string]$Path, [string]$SignerName = '', [string]$SignerOrganization = '')
+
+    $result = 'Rejected'
+    $status = 'NotChecked'
+    $reason = ''
+    $signer = 'none'
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction Stop)) { throw 'The file was not found.' }
+
+        $certificate = $null
+        $signature = $null
+        try {
+            try {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            } catch [System.Management.Automation.CommandNotFoundException] {
+                # Windows PowerShell started from PowerShell 7 can find the wrong copy of the module, which it
+                # cannot load. Load its own copy.
+                Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            }
+            if ($null -eq $signature) { throw 'The signature check returned nothing.' }
+            $status = [string]$signature.Status
+            $reason = [string]$signature.StatusMessage
+            $certificate = $signature.SignerCertificate
+        } catch {
+            # Windows could not do the check. Only find out if the file has a signer certificate at all.
+            $status = 'NotChecked'
+            $reason = $_.Exception.Message
+            $fullPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
+            try { $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($fullPath) } catch { $certificate = $null }
+        }
+
+        if ($null -ne $certificate) {
+            $names = @()
+            $organizations = @()
+            try {
+                $signer = [string]$certificate.Subject
+                $names = @(Get-PDSubjectValue -Subject $signer -Attribute 'CN')
+                $organizations = @(Get-PDSubjectValue -Subject $signer -Attribute 'O')
+            } catch {
+                $signer = 'the name could not be read'
+            }
+
+            # Compared character by character: -eq and -ceq skip characters that cannot be seen
+            $isExpected = ($SignerName -ne '') -or ($SignerOrganization -ne '')
+            if (($SignerName -ne '') -and -not (($names.Count -eq 1) -and [string]::Equals($names[0], $SignerName, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+            if (($SignerOrganization -ne '') -and -not (($organizations.Count -eq 1) -and [string]::Equals($organizations[0], $SignerOrganization, [System.StringComparison]::Ordinal))) { $isExpected = $false }
+
+            if (@('NotSigned', 'HashMismatch') -contains $status) {
+                $result = 'Rejected'
+            } elseif (($status -eq 'Valid') -and $isExpected) {
+                $result = 'Trusted'
+            } else {
+                $result = 'Unverified'
+                if ($status -eq 'Valid') { $reason = 'The signature is valid, but this is not the expected signer.' }
+            }
+        }
+    } catch {
+        $result = 'Rejected'
+        $reason = $_.Exception.Message
+    }
+
+    # The signer and the reason can hold text from the file: one line, no invisible characters, limited length
+    $shown = @($signer, $reason) | ForEach-Object {
+        $text = ([string]$_ -replace '[\p{C}\p{Z}]+', ' ').Trim()
+        if ($text.Length -gt 300) { $text = $text.Substring(0, 300) + '...' }
+        $text
+    }
+    $expected = @()
+    if ($SignerName -ne '') { $expected += "CN=$SignerName" }
+    if ($SignerOrganization -ne '') { $expected += "O=$SignerOrganization" }
+    $message = "Signature status: $status. Signer: $($shown[0])."
+    if ($result -ne 'Trusted') { $message += " Expected signer: $($expected -join ', '). $($shown[1])" }
+
+    return [pscustomobject]@{
+        Result  = $result
+        Status  = $status
+        Signer  = $shown[0]
+        Message = $message.Trim()
+    }
+}
+# PD-SIGCHECK-END
+
 Function Make-InTuneWin {
 
     param(
@@ -3148,6 +3370,17 @@ Function Make-InTuneWin {
         # Copy target file into temp dir
         Copy-Item -Path $sourceFileFull -Destination $workingDir -Force
         #Write-Log "Source copied to: $workingDir"
+
+        # Only start the tool if it is signed by Microsoft and unchanged. Checked before every use, because the
+        # file stays in the tools folder. It is not deleted here: it may have been put there on purpose.
+        $SignatureCheck = Test-PDInstallerSignature -Path $IntuneWinAppUtil -SignerOrganization 'Microsoft Corporation'
+        if ($SignatureCheck.Result -ne 'Trusted') {
+            Write-Log "IntuneWinAppUtil.exe is not a valid file signed by Microsoft Corporation, so it was not started and no package was created." "ERROR"
+            Write-Log "File: $IntuneWinAppUtil" "ERROR"
+            Write-Log $SignatureCheck.Message "ERROR"
+            Write-Log "Delete or move that file, then run this again: a new copy is downloaded from $IntuneWinAppUtilUrl" "ERROR"
+            Throw "Intune package creation failed: IntuneWinAppUtil.exe did not pass the signature check."
+        }
 
         # Run Intune Win32 Content Prep Tool
         & $IntuneWinAppUtil `
@@ -4101,7 +4334,7 @@ Function SearchJSONForApp {
             Write-log "Application data for $AppNameToSearch retrieved from public JSON:" "INFO2"
             $Output = ($AppData | ConvertTo-Json -Depth 10)
             
-            Write-Log $Output "INFO2"
+            Write-Log (Get-PDLogValue -Name 'ApplicationData' -Value $Output) "INFO2"
 
             # Record the needed data as variables for use in other functions
             # Convert the JSON values into local variables for access later
@@ -4111,9 +4344,9 @@ Function SearchJSONForApp {
                 $propName = $property.Name
                 $propValue = $property.Value
                 Set-Variable -Name $propName -Value $propValue -Scope Global
-                Write-Log "Should be: $propName = $propValue" "INFO2"
+                Write-Log "Should be: $propName = $(Get-PDLogValue -Name $propName -Value $propValue)" "INFO2"
                 $targetValue = Get-Variable -Name $propName -Scope Global
-                Write-Log "Ended up as: $propName = $($targetValue.Value)" "INFO2"
+                Write-Log "Ended up as: $propName = $(Get-PDLogValue -Name $propName -Value $targetValue.Value)" "INFO2"
 
             }
 
@@ -4132,7 +4365,7 @@ Function SearchJSONForApp {
             Write-log "Application data for $AppNameToSearch retrieved from private JSON:" "INFO2"
             $Output = ($AppData | ConvertTo-Json -Depth 10)
 
-            Write-Log $Output "INFO2"
+            Write-Log (Get-PDLogValue -Name 'ApplicationData' -Value $Output) "INFO2"
 
 
             # Record the needed data as variables for use in other functions
@@ -4143,9 +4376,9 @@ Function SearchJSONForApp {
                 $propName = $property.Name
                 $propValue = $property.Value
                 Set-Variable -Name $propName -Value $propValue -Scope Global
-                Write-Log "Should be: $propName = $propValue" "INFO2"
+                Write-Log "Should be: $propName = $(Get-PDLogValue -Name $propName -Value $propValue)" "INFO2"
                 $targetValue = Get-Variable -Name $propName -Scope Global
-                Write-Log "Ended up as: $propName = $($targetValue.Value)" "INFO2"
+                Write-Log "Ended up as: $propName = $(Get-PDLogValue -Name $propName -Value $targetValue.Value)" "INFO2"
 
             }
 
@@ -4202,7 +4435,7 @@ function Select-ApplicationFromJSON {
             $jsonText = Get-Content -LiteralPath $PublicJSONpath -Raw -Encoding UTF8
             $PublicJSONdata = $jsonText | ConvertFrom-Json -ErrorAction Stop
         } catch {
-            Write-Log "ConvertFrom-Json failed: $($_.Exception.Message)" "ERROR"
+            Write-Log "ConvertFrom-Json failed: $(Get-PDLogValue -Name 'Error' -Value $_.Exception.Message)" "ERROR"
             throw $_
         }
 
@@ -4244,13 +4477,13 @@ function Select-ApplicationFromJSON {
 
         Write-Log "Final values to be used to build ApplicationData.json URI:" "INFO2"
         Write-Log "StorageAccountName: $StorageAccountName" "INFO2"
-        Write-Log "SasToken: $SasToken" "INFO2"
+        Write-Log "SasToken: $(Get-PDLogValue -Name 'SasToken' -Value $SasToken)" "INFO2"
         Write-Log "ApplicationData_JSON_ContainerName: $ApplicationData_JSON_ContainerName" "INFO2"
         Write-Log "ApplicationData_JSON_BlobName: $ApplicationData_JSON_BlobName" "INFO2"
         $applicationJSONUri = "https://$StorageAccountName.blob.core.windows.net/$ApplicationData_JSON_ContainerName/$ApplicationData_JSON_BlobName"+"?"+"$SasToken"
 
 
-        Write-Log "Attempting to access ApplicationData.json with this URI: $applicationJSONUri" "INFO2"
+        Write-Log "Attempting to access ApplicationData.json with this URI: $(Get-PDLogValue -Name 'applicationJSONUri' -Value $applicationJSONUri)" "INFO2"
 
         Try{
 
@@ -4275,10 +4508,10 @@ function Select-ApplicationFromJSON {
             #$jsonData = Get-Content -Raw $LocalJSONpath | ConvertFrom-Json
             try {
                 $jsonText = Get-Content -LiteralPath $PrivateJSONpath -Raw -Encoding UTF8
-                Write-Log "Json text; $jsonText" "INFO2"
+                Write-Log "Json text; $(Get-PDLogValue -Name 'ApplicationData' -Value $jsonText)" "INFO2"
                 $PrivateJSONdata = $jsonText | ConvertFrom-Json -ErrorAction Stop
             } catch {
-                Write-Log "ConvertFrom-Json failed: $($_.Exception.Message)" "ERROR"
+                Write-Log "ConvertFrom-Json failed: $(Get-PDLogValue -Name 'Error' -Value $_.Exception.Message)" "ERROR"
                 throw $_
             }
 
@@ -4295,7 +4528,7 @@ function Select-ApplicationFromJSON {
 
         }catch{
 
-            Write-Log "SCRIPT: $LocalFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Accessing JSON from private share failed. Exit code returned: $_" "ERROR"
+            Write-Log "SCRIPT: $LocalFileName | FUNCTION: $($MyInvocation.MyCommand.Name) | END | Accessing JSON from private share failed. Exit code returned: $(Get-PDLogValue -Name 'Error' -Value $_)" "ERROR"
             #Exit 1
 
             Write-Log "Proceeding with only public JSON data." "WARNING"
@@ -4606,14 +4839,14 @@ Function Select-PrinterFromJSON {
 
     Write-Log "Final values to be used to build PrinterData.json URI:" "INFO2"
     Write-Log "StorageAccountName: $StorageAccountName" "INFO2"
-    Write-Log "SasToken: $SasToken" "INFO2"
+    Write-Log "SasToken: $(Get-PDLogValue -Name 'SasToken' -Value $SasToken)" "INFO2"
     Write-Log "PrinterData_JSON_ContainerName: $PrinterData_JSON_ContainerName" "INFO2"
     Write-Log "PrinterData_JSON_BlobName: $PrinterData_JSON_BlobName" "INFO2"
 
     $printerJSONUri = "https://$StorageAccountName.blob.core.windows.net/$PrinterData_JSON_ContainerName/$PrinterData_JSON_BlobName"+"?"+"$SasToken"
 
 
-    Write-Log "Attempting to access PrinterData.json with this URI: $printerJSONUri" "INFO2"
+    Write-Log "Attempting to access PrinterData.json with this URI: $(Get-PDLogValue -Name 'printerJSONUri' -Value $printerJSONUri)" "INFO2"
 
     Try{
 
@@ -4634,7 +4867,7 @@ Function Select-PrinterFromJSON {
             $jsonText = Get-Content -LiteralPath $LocalJSONpath -Raw -Encoding UTF8
             $jsonData = $jsonText | ConvertFrom-Json -ErrorAction Stop
         } catch {
-            Write-Log "ConvertFrom-Json failed: $($_.Exception.Message)" "ERROR"
+            Write-Log "ConvertFrom-Json failed: $(Get-PDLogValue -Name 'Error' -Value $_.Exception.Message)" "ERROR"
             throw $_
         }
 
@@ -4666,7 +4899,7 @@ Function Select-PrinterFromJSON {
 
     }catch{
 
-        Write-Log "Accessing JSON failed. Exit code returned: $_"
+        Write-Log "Accessing JSON failed. Exit code returned: $(Get-PDLogValue -Name 'Error' -Value $_)"
         Exit 1
         
     }
@@ -4872,7 +5105,7 @@ Function ParseJSON {
 
         Write-Log "Perceived JSON data: $jsonData" "INFO2"
     } catch {
-        Write-Log "ConvertFrom-Json failed: $($_.Exception.Message)" "ERROR"
+        Write-Log "ConvertFrom-Json failed: $(Get-PDLogValue -Name 'Error' -Value $_.Exception.Message)" "ERROR"
         Throw $_
     }
 
@@ -4900,6 +5133,8 @@ Function Read-OrgRegistryEntryValue {
     param(
         [Parameter(Mandatory = $true)][string]$Title,
         [Parameter(Mandatory = $true)][string]$Label,
+        # The registry value name. It decides whether the value itself may be shown and logged.
+        [Parameter(Mandatory = $true)][string]$ValueName,
         [AllowNull()][AllowEmptyString()][string]$Current
     )
 
@@ -4914,7 +5149,7 @@ Function Read-OrgRegistryEntryValue {
     While ($exit -eq "n"){
 
         Write-Log "Your current organization $Label (read from this PC) is:"
-        if ([string]::IsNullOrEmpty($Current)) { Write-Log "(not set)" } else { Write-Log "$Current" }
+        if ([string]::IsNullOrEmpty($Current)) { Write-Log "(not set)" } else { Write-Log "$(Get-PDLogValue -Name $ValueName -Value $Current)" }
         Write-Log ""
         # Write-Log "If this is acceptable, press Enter to continue or enter the new key now:" "WARNING"
         Write-Log "Options:"
@@ -4927,13 +5162,13 @@ Function Read-OrgRegistryEntryValue {
 
         if ($TempValue -eq "") {
             $ValueToUse = $Current
-            Write-Log "Using existing $($Label): $ValueToUse"
+            Write-Log "Using existing $($Label): $(Get-PDLogValue -Name $ValueName -Value $ValueToUse)"
         } elseif ($TempValue -eq "CLEAR") {
             $ValueToUse = ""
             Write-Log "Clearing $Label, setting to blank."
         } else {
             $ValueToUse = $TempValue
-            Write-Log "Using new $($Label): $ValueToUse"
+            Write-Log "Using new $($Label): $(Get-PDLogValue -Name $ValueName -Value $ValueToUse)"
         }
 
         Write-Log ""
@@ -5010,7 +5245,7 @@ Function Read-OrgRegistryEntryValues {
     # [hashtable]$HashTable = @{}
 
     [hashtable]$Values = @{
-        CustomRepoURL              = Read-OrgRegistryEntryValue -Title "GIT REPO URL"              -Label "Git Repo URL"            -Current $CustomRepoURL
+        CustomRepoURL              = Read-OrgRegistryEntryValue -Title "GIT REPO URL"              -Label "Git Repo URL"            -ValueName "CustomRepoURL" -Current $CustomRepoURL
 
     # if ($RepoURLtoUse -ne "" -or $null -ne $RepoURLtoUse) {
 
@@ -5018,7 +5253,7 @@ Function Read-OrgRegistryEntryValues {
 
     # }
 
-        CustomRepoToken            = Read-OrgRegistryEntryValue -Title "GIT REPO TOKEN"            -Label "Git Repo Token"          -Current $CustomRepoToken
+        CustomRepoToken            = Read-OrgRegistryEntryValue -Title "GIT REPO TOKEN"            -Label "Git Repo Token"          -ValueName "CustomRepoToken" -Current $CustomRepoToken
 
     # if ($CustomRepoTokenToUse -ne "" -or $null -ne $CustomRepoTokenToUse) {
 
@@ -5030,7 +5265,7 @@ Function Read-OrgRegistryEntryValues {
 
     # $PrinterContainerSASkey = Read-Host "SAS KEY"
 
-        PrinterContainerSASkey     = Read-OrgRegistryEntryValue -Title "PRINTER SHARE SAS KEY"     -Label "PRINTER share SAS key"   -Current $PrinterContainerSASkey
+        PrinterContainerSASkey     = Read-OrgRegistryEntryValue -Title "PRINTER SHARE SAS KEY"     -Label "PRINTER share SAS key"   -ValueName "PrinterContainerSASkey" -Current $PrinterContainerSASkey
 
     # if ($PrintSASKeytoUse -ne "" -or $null -ne $PrintSASKeytoUse) {
 
@@ -5042,7 +5277,7 @@ Function Read-OrgRegistryEntryValues {
 
     # $ApplicationContainerSASkey = Read-Host "SAS KEY"
 
-        ApplicationContainerSASkey = Read-OrgRegistryEntryValue -Title "APPLICATION SHARE SAS KEY" -Label "APP share SAS key"       -Current $ApplicationContainerSASkey
+        ApplicationContainerSASkey = Read-OrgRegistryEntryValue -Title "APPLICATION SHARE SAS KEY" -Label "APP share SAS key"       -ValueName "ApplicationContainerSASkey" -Current $ApplicationContainerSASkey
 
     # if ($ApplicationSASKeytoUse -ne "" -or $null -ne $ApplicationSASKeytoUse) {
 
@@ -5816,7 +6051,7 @@ Function OrganizationRegistryEntries--InTune-Setup{
         foreach ($key in $ReturnHash.Keys) {
 
             $value = $ReturnHash[$key]
-            Write-Log "   $key : $value" "INFO2"
+            Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
 
         }
 
@@ -5825,7 +6060,7 @@ Function OrganizationRegistryEntries--InTune-Setup{
             Set-Variable -Name $key -Value $ReturnHash[$key] -Scope Local
             # Write-Log "Should be: $key = $($ReturnHash[$key])"
             $targetValue = Get-Variable -Name $key -Scope Local
-            Write-Log "Ended up as: $key = $($targetValue.Value)" "INFO2"
+            Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)" "INFO2"
 
         }
 
@@ -6650,7 +6885,7 @@ Function OrganizationRegistryEntries--Local-Setup {
     Write-Log ""
     foreach ($Entry in $Entries) {
         $ShownValue = $Entry.Groups['v'].Value -replace '""', '"'
-        if ([string]::IsNullOrEmpty($ShownValue)) { $ShownValue = "(blank)" }
+        if ([string]::IsNullOrEmpty($ShownValue)) { $ShownValue = "(blank)" } else { $ShownValue = Get-PDLogValue -Name $Entry.Groups['n'].Value -Value $ShownValue }
         Write-Log ("   {0}\{1} = {2}" -f $Entry.Groups['k'].Value, $Entry.Groups['n'].Value, $ShownValue) "INFO2"
     }
     Write-Log ""
@@ -6685,7 +6920,8 @@ Function OrganizationRegistryEntries--Local-Setup {
             -AlsoLockDown $True
         $ExitCode = $global:LASTEXITCODE
     } catch {
-        Write-Log "The registry write stopped with an error: $_" "ERROR"
+        # Only the kind of error: its message can repeat a value that was being written
+        Write-Log "The registry write stopped with an error: $($_.Exception.GetType().Name)" "ERROR"
         $ExitCode = 1
     }
 
@@ -7096,6 +7332,41 @@ Function Show-GraphUploadCredentialState {
     return $summary
 }
 
+Function Show-GraphUploadAppReview {
+    param([Parameter(Mandatory = $true)][object]$Review)
+
+    foreach ($Finding in @($Review.Lines)) { Write-Log ("     " + $Finding) 'INFO2' }
+}
+
+Function Read-GraphUploadAppChoice {
+    # What to do with an existing registration that needs a closer look (Get-PDEntraAppReview). Returns
+    # 'Back', 'CreateNew' or 'UseExisting'. Enter goes back; anything unknown asks again.
+    param([Parameter(Mandatory = $true)][object]$Review)
+
+    Write-Log ""
+    Write-Log "This existing app registration needs a closer look:" 'WARNING'
+    foreach ($Reason in @($Review.Reasons)) { Write-Log ("     - " + $Reason) 'WARNING' }
+    Write-Log ""
+    foreach ($Sentence in @($Review.Explanation)) { Write-Log $Sentence }
+    Write-Log ""
+    Write-Log "     1 - Go back without changing anything (default)"
+    Write-Log "     2 - Create a new app registration and leave this one alone"
+    Write-Log "     3 - Use this existing app registration"
+    Write-Log ""
+
+    While ($true) {
+
+        $Answer = ([string](Read-Host "1/2/3 [1]")).Trim()
+
+        if ($Answer -eq '' -or $Answer -eq '1') { return 'Back' }
+        if ($Answer -eq '2') { return 'CreateNew' }
+        if ($Answer -eq '3') { return 'UseExisting' }
+
+        Write-Log "Invalid input. Please enter 1, 2 or 3, or press Enter to go back." 'ERROR'
+
+    }
+}
+
 Function Invoke-GraphUploadProvisionApplication {
 
     # Spec 7.2 "Create/configure". The prompts and the confirmation are here; every tenant write is
@@ -7115,6 +7386,8 @@ Function Invoke-GraphUploadProvisionApplication {
     $Session = Connect-GraphUploadAdminSession -IncludeConsent -Purpose 'automatically create or configure the Azure App Registration'
     if ($null -eq $Session) { return }
 
+    $NewApp = @{}   # filled in once a registration was created next to an existing one
+
     try {
 
         Write-Log ""
@@ -7129,7 +7402,7 @@ Function Invoke-GraphUploadProvisionApplication {
             Write-Log "     Not found: no Azure App Registration named '$AppName' exists yet." 'INFO2'
         } elseif (-not $Found.Multiple) {
             $Existing = @($Found.Apps)[0]
-            Write-Log "     Found: '$AppName' already exists (id $($Existing.ApplicationId), created $($Existing.Created))." 'INFO2'
+            Write-Log "     Found: '$AppName' already exists (id $(ConvertTo-PDEntraDisplayText -Value $Existing.ApplicationId), created $(ConvertTo-PDEntraDisplayText -Value $Existing.Created))." 'INFO2'
         }
 
         if ($Found.Multiple) {
@@ -7138,7 +7411,7 @@ Function Invoke-GraphUploadProvisionApplication {
             Write-Log "More than one Azure App Registration is named '$AppName'. Pick the one PowerDeploy should use:" 'WARNING'
 
             foreach ($Candidate in @($Found.Apps)) {
-                Write-Log ("     {0}   (created {1})" -f [string]$Candidate.ApplicationId, [string]$Candidate.Created) 'INFO2'
+                Write-Log ("     {0}   (created {1})" -f (ConvertTo-PDEntraDisplayText -Value $Candidate.ApplicationId), (ConvertTo-PDEntraDisplayText -Value $Candidate.Created)) 'INFO2'
             }
 
             While ($true) {
@@ -7162,10 +7435,38 @@ Function Invoke-GraphUploadProvisionApplication {
 
         }
 
-        # One plain list of what is about to happen, then one question.
+        # An existing registration was found by its name only, and anyone who may create one can type
+        # that name. So show who can act as it before it is given anything, and from here on use
+        # exactly the one that was shown. A new registration has nothing to review.
+        $Choice = ''
+        if ($Found.Found) {
+
+            if (-not $Found.Multiple) { $ApplicationId = [string]$Existing.ApplicationId }
+            $Picked = @(@($Found.Apps) | Where-Object { ([string]$_.ApplicationId) -ieq $ApplicationId })[0]
+
+            Write-Log ""
+            Write-Log "Checking who can act as this app registration and what it may already do (nothing is changed)..." 'INFO2'
+
+            $Review = Get-PDEntraAppReview -ApplicationId $ApplicationId -ClientId ([string]$Picked.ClientId) -Session $Session
+            Show-GraphUploadAppReview -Review $Review
+
+            if ($Review.NeedsChoice) {
+                $Choice = Read-GraphUploadAppChoice -Review $Review
+                if ($Choice -ne 'CreateNew' -and $Choice -ne 'UseExisting') {
+                    Write-Log "Cancelled; nothing was changed." 'WARNING'
+                    return
+                }
+            }
+
+        }
+        $CreateNew = ($Choice -eq 'CreateNew')
+
+        # One plain list of what is about to happen, then one question (the choice above already was one).
         Write-Log ""
         Write-Log "PowerDeploy will now:" 'WARNING'
-        if ($Found.Found) {
+        if ($CreateNew) {
+            Write-Log "     1 - Create another Azure App Registration named '$AppName' and leave the existing one ($ApplicationId) alone"
+        } elseif ($Found.Found) {
             Write-Log "     1 - Use the existing Azure App Registration '$AppName'"
         } else {
             Write-Log "     1 - Create an Azure App Registration named '$AppName' (none exists yet)"
@@ -7174,7 +7475,7 @@ Function Invoke-GraphUploadProvisionApplication {
         Write-Log "     3 - Create a secret for this PC (valid $LifetimeDays day(s)), test it, and save it encrypted for your Windows account"
         Write-Log ""
 
-        if (-not (Read-GraphUploadYesNo -Question "Go ahead?" -Default $true)) {
+        if (-not $Choice -and -not (Read-GraphUploadYesNo -Question "Go ahead?" -Default $true)) {
             Write-Log "Cancelled; nothing was changed." 'WARNING'
             return
         }
@@ -7182,7 +7483,14 @@ Function Invoke-GraphUploadProvisionApplication {
         Write-Log ""
         Write-Log "Setting up the Azure App Registration. A brand-new secret can take a few minutes to start working; Setup waits for it (up to 5 minutes)..." 'INFO2'
 
-        $Result = Start-PDGraphUploadProvisioning -Session $Session -ApplicationId $ApplicationId -SecretLifetimeDays $LifetimeDays
+        if ($CreateNew) {
+            $Result = Start-PDGraphUploadProvisioning -Session $Session -CreateNew -CreatedApp $NewApp -SecretLifetimeDays $LifetimeDays
+        } elseif (-not $Found.Found) {
+            # "None exists yet" was said above, so one that turns up now must be reviewed first.
+            $Result = Start-PDGraphUploadProvisioning -Session $Session -RefuseExisting -SecretLifetimeDays $LifetimeDays
+        } else {
+            $Result = Start-PDGraphUploadProvisioning -Session $Session -ApplicationId $ApplicationId -SecretLifetimeDays $LifetimeDays
+        }
 
         Show-GraphUploadSteps -Steps $Result.Steps
 
@@ -7216,6 +7524,15 @@ Function Invoke-GraphUploadProvisionApplication {
         Write-Log "Guided manual publishing is still available from the printer and app wizards." 'WARNING'
 
     } Finally {
+
+        # Also after a failure in a later step: the new registration exists by then.
+        if ($NewApp.ApplicationId) {
+            Write-Log ""
+            Write-Log "Write down the ID of the new app registration: $($NewApp.ApplicationId)" 'WARNING'
+            Write-Log "     In Entra this is its object ID. Its application (client) ID is $($NewApp.ClientId)." 'INFO2'
+            Write-Log "     The next time Setup looks for '$AppName', it lists $(if ($Found.Multiple) { 'all of them' } else { 'both apps' }) and asks which one to use: pick the one with this ID." 'INFO2'
+            Write-Log "     The existing app ($ApplicationId) was not changed. Remove it in Entra once you are sure nobody uses it." 'INFO2'
+        }
 
         $Closed = Disconnect-PDGraphInteractive -Session $Session
         Write-Log "     $($Closed.Message)" 'INFO2'
@@ -8384,6 +8701,57 @@ Function Invoke-InTuneAutoUpload {
                 Write-Log ""
             }
 
+            # The new app gets only the groups typed above: exclusions, assignment filters and settings of
+            # the old app(s) are not carried over. Losing an exclusion or a filter, or not being able to
+            # tell, needs its own yes before the replace question.
+            if ($ExistingSameMode.Count -gt 0) {
+                $Replacement = Get-PDIntuneReplacementReview -Apps $ExistingSameMode -NewGroups @($Review.ResolvedGroups) -AuthContext $LookupAuthContext -AllGroupNames
+
+                Write-Log "ASSIGNED TODAY:"
+                foreach ($App in $ExistingSameMode) {
+                    Write-Log ("     {0} ({1})" -f $App.DisplayName, $App.AppId)
+                    $AppRows = @(@($Replacement.Assignments) | Where-Object { [string]$_.AppId -eq [string]$App.AppId })
+                    if (@($Replacement.UnreadAppIds) -contains [string]$App.AppId) {
+                        Write-Log "          COULD NOT BE READ. It is not known who has this app today." 'WARNING'
+                    } elseif ($AppRows.Count -eq 0) {
+                        Write-Log "          No assignments"
+                    }
+                    foreach ($AppRow in $AppRows) { Write-Log ("          {0}" -f (Get-PDIntuneAssignmentText -Row $AppRow)) }
+                }
+                Write-Log ""
+                Write-Log "ASSIGNED AFTER REPLACING:"
+                foreach ($Group in @($Review.ResolvedGroups)) {
+                    Write-Log ("     {0}: {1}" -f $Group.Intent, (Get-PDIntuneGroupLabel -Id $Group.Id -Name $Group.DisplayName))
+                }
+                if (@($Review.ResolvedGroups).Count -eq 0) { Write-Log "     No assignments" }
+                Write-Log ""
+
+                $ChangeLines = @($Replacement.BlockingLines) + @($Replacement.NoticeLines)
+                if ($ChangeLines.Count -gt 0) {
+                    Write-Log "WHAT REPLACING CHANGES:" 'WARNING'
+                    foreach ($ChangeLine in $ChangeLines) { Write-Log ("     {0}" -f $ChangeLine) 'WARNING' }
+                } else {
+                    Write-Log "Replacing does not change who gets this app." 'INFO2'
+                }
+                Write-Log ""
+
+                if ($Replacement.NeedsConfirmation) {
+                    $LossQuestion = 'Continue and lose the exclusions or assignment filters listed above?'
+                    if (@($Replacement.CannotTell).Count -gt 0) {
+                        $LossQuestion = 'The current assignments could not be fully read, so exclusions or assignment filters may be lost without being listed. Continue anyway?'
+                    }
+                    $LossNote = "Exclusions and assignment filters are not carried over to the new app.`n" +
+                                "Without them, it can install on devices or for users that are left out today.`n" +
+                                "Answer n to continue with the guided manual setup instead. Nothing is created."
+                    if (-not (Read-GraphUploadYesNo -Question $LossQuestion -Default $false -Note $LossNote)) {
+                        Write-Log "Not replacing the existing app(s); nothing was created. Continuing with the guided manual setup." 'WARNING'
+                        Pause
+                        return $false
+                    }
+                    Write-Log ""
+                }
+            }
+
             # Replacing needs its own explicit yes. Declining stops here: creating a second app for
             # the same thing in the same mode is what the lookup exists to prevent.
             $ReplaceApps = @()
@@ -8720,16 +9088,16 @@ Try{
         #Write-Log "Organization custom registry values retrieved:"
         foreach ($key in $ReturnHash.Keys) {
             $value = $ReturnHash[$key]
-            Write-Log "   $key : $value" "INFO2"
+            Write-Log "   $key : $(Get-PDLogValue -Name $key -Value $value)" "INFO2"
         }    
 
         # Turn the returned hashtable into variables
         Write-Log "Setting organization custom registry values as local variables..." "INFO2"
         foreach ($key in $ReturnHash.Keys) {
             Set-Variable -Name $key -Value $ReturnHash[$key] -Scope Local
-            Write-Log "Should be: $key = $($ReturnHash[$key])" "INFO2"
+            Write-Log "Should be: $key = $(Get-PDLogValue -Name $key -Value $ReturnHash[$key])" "INFO2"
             $targetValue = Get-Variable -Name $key -Scope Local
-            Write-Log "Ended up as: $key = $($targetValue.Value)" "INFO2"
+            Write-Log "Ended up as: $key = $(Get-PDLogValue -Name $key -Value $targetValue.Value)" "INFO2"
 
         }
 

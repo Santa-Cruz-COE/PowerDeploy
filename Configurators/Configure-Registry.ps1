@@ -149,11 +149,99 @@ function Test-PathSyntaxValidity {
 
 
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 function Write-Log {
     param(
         [string]$Message,
         [string]$Level = "INFO"
     )
+    $Message = Protect-PDLogText -Text $Message
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $logEntry = "[$timestamp] [$Level] $Message"
     
@@ -183,6 +271,26 @@ function Write-Log {
             Start-Sleep -Milliseconds 40
         }
     }
+}
+
+
+# What the log may say about a value read from the registry: the value itself, or for a secret only its state.
+# With -Compare the state says how it compares to the expected value.
+Function Get-ReadValueText {
+    param(
+        [string]$Name,
+        [string]$Actual,
+        [string]$Expected,
+        [switch]$Compare
+    )
+
+    if ($Actual -eq "Path found only") { return $Actual }
+    if (-not (Test-PDSecretName -Name $Name)) { return (Get-PDLogValue -Name $Name -Value $Actual) }
+    if ([string]::IsNullOrWhiteSpace($Actual)) { return "blank" }
+    if (@("KeyPath exists, but ValueName does not exist", "KeyPath exists, but could not read value", "KeyPath does not exist") -contains $Actual) { return "missing" }
+    if (-not $Compare) { return (Get-PDLogValue -Name $Name -Value $Actual) }
+    if ($Actual -eq $Expected) { return "matches the expected value" }
+    return "differs from the expected value"
 }
 
 
@@ -217,10 +325,13 @@ Function Reg-Read{
 
             $ThisValue = Get-ItemProperty -Path $registryPath -Name $ValueNameToRead -ErrorAction SilentlyContinue
             $ReturnValue = $($ThisValue.$ValueNameToRead)
-            Write-Log "Current value: $ReturnValue"
+            $IsMissing = ($ReturnValue -eq $null -and -not ($ThisValue.PSObject.Properties.Name -contains $ValueNameToRead))
+            $ShownValue = Get-ReadValueText -Name $ValueNameToRead -Actual $ReturnValue -Expected $Value -Compare:($Function -eq 'Modify')
+            if ($IsMissing -and (Test-PDSecretName -Name $ValueNameToRead)) { $ShownValue = "missing" }
+            Write-Log "Current value: $ShownValue"
             Write-Log "Function: $($MyInvocation.MyCommand.Name) | End"
 
-            if ($ReturnValue -eq $null -and -not ($ThisValue.PSObject.Properties.Name -contains $ValueNameToRead)) {
+            if ($IsMissing) {
                 Write-Log "Key path ($registryPath) exists, but value name at ($ValueNameToRead) does not exist"
                 Return "KeyPath exists, but ValueName does not exist"
             }
@@ -257,6 +368,15 @@ Function Reg-Read{
 Function Reg-Backup {
 
     Write-Log "Function: $($MyInvocation.MyCommand.Name) | Begin"
+
+    # The PowerDeploy key can hold credentials, and a .reg file is plain text that stays on the disk, so that key
+    # and everything below it is never exported. WOW6432Node is the 32-bit view of the same key. The pattern is
+    # wide on purpose: it takes any way to write the path, also ones that this script or reg.exe refuses today.
+    if ($KeyPath -match '^\s*(?:Registry::)?(?:HKLM|HKEY_LOCAL_MACHINE):?[\\/]+SOFTWARE[\\/]+(?:WOW6432Node[\\/]+)*PowerDeploy(?:[\\/]|\s*$)') {
+        Write-Log "Backup skipped for ${KeyPath}: this key can hold credentials, and a backup file would store them as plain text."
+        Write-Log "Function: $($MyInvocation.MyCommand.Name) | End"
+        Return $True
+    }
 
     # Ensure backup directory exists
     $backupDir = Split-Path -Parent $BackupPath
@@ -303,7 +423,7 @@ Function Reg-Backup {
 
         # $result = reg export "$output" $backupPath /y
 
-        foreach ($line in $result){Write-Log "reg export: $_"}
+        foreach ($line in $result){Write-Log "reg export: $line"}
         Write-Log "Registry backed up to: $backupPath"
 
 
@@ -372,7 +492,7 @@ function Reg-Modify {
             Write-Log "Attempting to set the following:"
             Write-Log "KeyPath: $KeyPath"
             Write-Log "ValueName: $ValueName"
-            Write-Log "Value: $Value"       
+            Write-Log "Value: $(Get-PDLogValue -Name $ValueName -Value $Value)"       
             Write-Log "Type: $ValueType"
 
             Set-ItemProperty -Path $KeyPath -Name $ValueName -Value $Value -Type $ValueType
@@ -386,7 +506,10 @@ function Reg-Modify {
         return $true
     }
     catch {
-        Write-Log "Error: $($_.Exception.Message)" "ERROR"
+        # An error message can repeat the value, so for a secret only the kind of error is shown
+        $ErrorText = $_.Exception.Message
+        if (($KeyOnly -eq $false) -and (Test-PDSecretName -Name $ValueName)) { $ErrorText = $_.Exception.GetType().Name }
+        Write-Log "Error: $ErrorText" "ERROR"
         Write-Log "Function: $($MyInvocation.MyCommand.Name) | End"
 
         return $false
@@ -926,7 +1049,10 @@ Try {
 
 } catch {
 
-    Write-Host "ERROR: Issue with ValueType: $_" -ForegroundColor Red
+    # An error message can repeat the value, so for a secret only the kind of error is shown
+    $ErrorText = "$_"
+    if (Test-PDSecretName -Name $ValueName) { $ErrorText = $_.Exception.GetType().Name }
+    Write-Host "ERROR: Issue with ValueType: $(Protect-PDLogText -Text $ErrorText)" -ForegroundColor Red
     Exit 1
 
 }
@@ -951,7 +1077,7 @@ Write-Log "Function: $Function"
 Write-Log "Targetted registry key:"
 Write-Log "  KeyPath: $KeyPath"
 Write-Log "  ValueName: $ValueName"
-Write-Log "  Value: $Value"       
+Write-Log "  Value: $(Get-PDLogValue -Name $ValueName -Value $Value)"       
 Write-Log "  Type: $ValueType"
 Write-Log "  KeyOnly: $KeyOnly"
 Write-log "================================="
@@ -1006,7 +1132,7 @@ if ($ReturnValue -eq "KeyPath exists, but could not read value" -or $ReturnValue
 
 } else {
 
-    Write-Log "SCRIPT: $ThisFileName | Current value of ($KeyPath\$ValueName) is: $ReturnValue"
+    Write-Log "SCRIPT: $ThisFileName | Current value of ($KeyPath\$ValueName) is: $(Get-ReadValueText -Name $ValueName -Actual $ReturnValue -Expected $Value -Compare:($function -eq 'Modify'))"
 
 }
 
@@ -1014,7 +1140,7 @@ if ($ReturnValue -eq "KeyPath exists, but could not read value" -or $ReturnValue
 
 if ($function -eq "Read"){
 
-    Write-Log "SCRIPT: $ThisFileName | END | Returning ""$ReturnValue"" to runner."
+    Write-Log "SCRIPT: $ThisFileName | END | Returning ""$(Get-ReadValueText -Name $ValueName -Actual $ReturnValue)"" to runner."
     return $Returnvalue
     
 }
@@ -1039,7 +1165,7 @@ if ($function -eq "Read-All"){
 
         Write-log "[$keyPath]"
         $values.GetEnumerator() | ForEach-Object {
-            Write-Host "  $($_.Key) = $($_.Value)"
+            Write-Host "  $($_.Key) = $(Get-PDLogValue -Name $_.Key -Value $_.Value)"
         }
     }
 
@@ -1137,7 +1263,7 @@ if ($function -eq "Modify" -or $function -eq "Backup"){
             Write-Log "---------------------------------"
 
 
-            Write-Log "SCRIPT: $ThisFileName | Final local value of key $ValueName : $FinalValue"
+            Write-Log "SCRIPT: $ThisFileName | Final local value of key $ValueName : $(Get-ReadValueText -Name $ValueName -Actual $FinalValue -Expected $Value -Compare)"
 
             if($FinalValue -eq $Value){
 

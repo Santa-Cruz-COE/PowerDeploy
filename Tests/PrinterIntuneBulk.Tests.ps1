@@ -750,18 +750,41 @@ function Remove-BulkCreateStubs {
     Set-Item -Path function:global:Invoke-PDIntuneUpload -Value $script:RealUploader
 }
 
+function New-MockAssignment {
+    # One mobileApp assignment in the shape Intune returns it, with its own default settings.
+    param([string]$GroupId, [string]$Intent = 'required', [string]$Type = 'groupAssignmentTarget', [AllowNull()][object]$FilterId = $null, [string]$FilterType = 'none', [hashtable]$Settings = @{})
+    $target = @{ '@odata.type' = ('#microsoft.graph.' + $Type); deviceAndAppManagementAssignmentFilterId = $FilterId; deviceAndAppManagementAssignmentFilterType = $FilterType }
+    if ($GroupId) { $target['groupId'] = $GroupId }
+    $all = @{ '@odata.type' = '#microsoft.graph.win32LobAppAssignmentSettings'; notifications = 'showAll'; restartSettings = $null; installTimeSettings = $null
+              deliveryOptimizationPriority = 'notConfigured'; autoUpdateSettings = $null; inUseSettings = $null }
+    foreach ($name in $Settings.Keys) { $all[$name] = $Settings[$name] }
+    return @{ id = 'as1'; intent = $Intent; source = 'direct'; sourceId = 'src'; target = $target; settings = $all }
+}
+
 function Set-AppStoreMock {
-    param([hashtable]$Behaviour)   # app id -> 'ok' | 'delete-fails' | 'read-fails' | 'gone'
+    param(
+        [hashtable]$Behaviour,          # app id -> 'ok' | 'delete-fails' | 'read-fails' | 'app-read-fails' | 'empty-answer' | 'gone'
+        [hashtable]$Assignments = @{}   # app id -> its assignments; g1 required when not given
+    )
     $script:AppBehaviour = $Behaviour
+    $script:AppAssignments = $Assignments
     Set-MockGraph -Router {
         param($Method, $Uri)
+        $g = [regex]::Match($Uri, '/groups/([^/?]+)')
+        if ($Method -eq 'Get' -and $g.Success) { return (New-MockResponse -Body @{ id = $g.Groups[1].Value; displayName = ('Name of ' + $g.Groups[1].Value) }) }
         $m = [regex]::Match($Uri, '/mobileApps/([^/?]+)(/assignments)?')
         if (-not $m.Success) { return $null }
         $id = $m.Groups[1].Value
         $how = [string]$script:AppBehaviour[$id]
         if ($how -eq 'gone') { return (New-MockResponse -Status 404 -Body @{ error = @{ code = 'NotFound'; message = 'gone' } }) }
         if ($Method -eq 'Get' -and $how -eq 'read-fails') { return (New-MockResponse -Status 403 -Body @{ error = @{ code = 'Forbidden'; message = 'no' } }) }
-        if ($Method -eq 'Get' -and $m.Groups[2].Success) { return (New-MockResponse -Body @{ value = @(@{ id = 'as1'; intent = 'required'; target = @{ groupId = 'g1' } }) }) }
+        if ($Method -eq 'Get' -and $how -eq 'app-read-fails' -and -not $m.Groups[2].Success) { return (New-MockResponse -Status 403 -Body @{ error = @{ code = 'Forbidden'; message = 'no' } }) }
+        if ($Method -eq 'Get' -and $m.Groups[2].Success) {
+            if ($how -eq 'empty-answer') { return (New-MockResponse -Body '') }
+            $list = @(New-MockAssignment -GroupId 'g1')
+            if ($script:AppAssignments.ContainsKey($id)) { $list = @($script:AppAssignments[$id]) }
+            return (New-MockResponse -Body @{ value = $list })
+        }
         if ($Method -eq 'Get') { return (New-MockResponse -Body @{ id = $id; displayName = "PRINTER: $id" }) }
         if ($Method -eq 'Delete' -and $how -eq 'delete-fails') { return (New-MockResponse -Status 400 -Body @{ error = @{ code = 'BadRequest'; message = 'cannot' } }) }
         if ($Method -eq 'Delete') { return (New-MockResponse -Status 204) }
@@ -801,8 +824,8 @@ Add-TestCase 'B60' 'override deletes the old app only after the new one exists, 
         Assert-Equal 'N' $alpha.Include 'a finished printer is not retried'
 
         $calls = @(Get-MockCalls | ForEach-Object { '{0} {1}' -f $_.Method, ($_.Uri -replace '^https://graph.microsoft.com/beta/deviceAppManagement', '') })
-        Assert-Equal 'Get /mobileApps/old-alpha|Get /mobileApps/old-alpha/assignments|Delete /mobileApps/old-alpha' ($calls -join '|') 'backup reads happen before the delete, and nothing else is touched'
-        Assert-Equal 0 ([int]$script:Uploads[0].At) 'the new app was created before any call about the old app'
+        Assert-Equal 'Get /mobileApps/old-alpha/assignments|Get /mobileApps/old-alpha|Get /mobileApps/old-alpha/assignments|Delete /mobileApps/old-alpha|Get /mobileApps/old-zulu/assignments' ($calls -join '|') 'assignments are read first, backup reads happen before the delete, and nothing else is touched'
+        Assert-Equal 1 ([int]$script:Uploads[0].At) 'only the read of the old assignments came before the new app was created'
 
         $backupFile = Join-Path $backups 'old-alpha.json'
         Assert-True (Test-Path -LiteralPath $backupFile) 'the backup file exists'
@@ -814,7 +837,7 @@ Add-TestCase 'B60' 'override deletes the old app only after the new one exists, 
         Assert-Equal 'Failed' $zulu.Result 'a failed create is reported'
         Assert-Like '*existing app was not touched*' $zulu.Error 'and says the old app is safe'
         Assert-Equal 'Y' $zulu.Include 'a failed printer is marked for retry'
-        Assert-Equal 0 @(Get-MockCalls | Where-Object { $_.Uri -like '*old-zulu*' }).Count 'a failed create never touches the old app'
+        Assert-Equal 'Get' (@(Get-MockCalls | Where-Object { $_.Uri -like '*old-zulu*' } | ForEach-Object { $_.Method }) -join '|') 'a failed create only ever read the old app, no DELETE'
 
         Assert-True (@($script:Uploads | ForEach-Object { $_.AllowDuplicateName }) -notcontains $false) 'override rows may share the old name'
     } finally {
@@ -860,7 +883,7 @@ Add-TestCase 'B61' 'one printer failing never stops the batch; skips and creates
 }
 $script:B61Progress = @()
 
-Add-TestCase 'B62' 'an old app whose backup cannot be read is never deleted' {
+Add-TestCase 'B62' 'an old app that cannot be read, or whose backup cannot be read, is never deleted' {
     $catalog = Get-PDPrinterJsonCatalog -Path (New-TestJsonFile -Json $script:GoodJson)
     Install-BulkCreateStubs
     try {
@@ -868,9 +891,250 @@ Add-TestCase 'B62' 'an old app whose backup cannot be read is never deleted' {
         Set-AppStoreMock -Behaviour @{ 'old-alpha' = 'read-fails' }
         $results = @(Invoke-PDPrinterBulkCreate -StagedRows @(New-CreateRow -Name 'Alpha-Lobby' -Action 'Override' -OldIds @('old-alpha')) `
                         -Catalog $catalog -AuthContext $script:FakeAuth -Context @{ BackupFolder = (Join-Path $script:TempRoot 'b62'); IntuneWinPath = 'x'; RetryDelaySeconds = 0 })
+        Assert-Equal 'Failed' $results[0].Result 'assignments that cannot be read stop the row'
+        Assert-Like '*Cannot tell: the assignments of app old-alpha could not be read*' $results[0].Error 'and why'
+        Assert-Equal 0 $script:Uploads.Count 'nothing was uploaded'
+        Assert-Equal 0 @(Get-MockCalls -Method Delete).Count 'and nothing deleted'
+
+        # The assignments can be read, the backup afterwards cannot.
+        Set-AppStoreMock -Behaviour @{ 'old-alpha' = 'app-read-fails' }
+        $results = @(Invoke-PDPrinterBulkCreate -StagedRows @(New-CreateRow -Name 'Alpha-Lobby' -Action 'Override' -OldIds @('old-alpha')) `
+                        -Catalog $catalog -AuthContext $script:FakeAuth -Context @{ BackupFolder = (Join-Path $script:TempRoot 'b62'); IntuneWinPath = 'x'; RetryDelaySeconds = 0 })
         Assert-Equal 'CreatedOldNotDeleted' $results[0].Result 'reported as needing attention'
         Assert-Like '*Backup failed, so the app was NOT deleted*' $results[0].Error 'and why'
         Assert-Equal 0 @(Get-MockCalls -Method Delete).Count 'no DELETE without a backup'
+    } finally {
+        Remove-BulkCreateStubs
+    }
+}
+
+# --- Override: what the old app's assignments would lose (exclusions, filters, unreadable) ---
+
+function Invoke-OverrideCase {
+    # One bulk run over rows made of { Name; OldIds; Required; Available; Action }. Returns Results, Log, Backups.
+    param([Parameter(Mandatory = $true)][object[]]$Rows, [hashtable]$Behaviour = @{}, [hashtable]$Assignments = @{})
+    $catalog = Get-PDPrinterJsonCatalog -Path (New-TestJsonFile -Json $script:GoodJson)
+    $backups = Join-Path $script:TempRoot ('override-' + [guid]::NewGuid().ToString('N'))
+    Install-BulkCreateStubs
+    try {
+        $script:UploadPlan = @{}
+        $script:CaseLog = @()
+        $script:CaseProgress = @()
+        Set-AppStoreMock -Behaviour $Behaviour -Assignments $Assignments
+        $staged = @(foreach ($r in $Rows) {
+            $row = New-CreateRow -Name $r.Name -Action $(if ($r.Action) { $r.Action } else { 'Override' }) -OldIds @($r.OldIds)
+            if ($null -ne $r.Required)  { $row.RequiredIds  = @($r.Required) }
+            if ($null -ne $r.Available) { $row.AvailableIds = @($r.Available) }
+            $row
+        })
+        $results = @(Invoke-PDPrinterBulkCreate -StagedRows $staged -Catalog $catalog -AuthContext $script:FakeAuth `
+                        -Context @{ BackupFolder = $backups; IntuneWinPath = 'x.intunewin'; RetryDelaySeconds = 0 } `
+                        -OnProgress { param($Index, $Total, $Row, $Result) $script:CaseProgress += ('{0}/{1} {2}' -f $Index, $Total, $Result.Result) } `
+                        -Log { param($Message, $Level) $script:CaseLog += ('{0}: {1}' -f $Level, $Message) })
+        return [pscustomobject]@{ Results = $results; Log = ($script:CaseLog -join "`n"); Backups = $backups }
+    } finally {
+        Remove-BulkCreateStubs
+    }
+}
+
+Add-TestCase 'B65' 'override: an exclusion on the old app fails that row before anything is created; the other rows go on' {
+    $run = Invoke-OverrideCase -Rows @(
+        @{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha') },
+        @{ Name = 'Zulu-Copier'; OldIds = @('old-zulu') }
+    ) -Assignments @{ 'old-alpha' = @((New-MockAssignment -GroupId 'g1'), (New-MockAssignment -GroupId 'g-loaner' -Type 'exclusionGroupAssignmentTarget')) }
+
+    $alpha = $run.Results[0]
+    Assert-Equal 'Failed' $alpha.Result 'the row with the exclusion is not processed'
+    Assert-Like '*Exclusion lost: Name of g-loaner (g-loaner) is excluded*' $alpha.Error 'the exclusion is named'
+    Assert-Like '*Nothing was created*existing app was not touched*Change this on the existing app in Intune*Printer--InTune-Setup*' $alpha.Error 'and the way out is given'
+    Assert-Equal 'Y' $alpha.Include 'it stays marked for a retry'
+    Assert-Equal '' $alpha.NewAppId 'no new app'
+    Assert-Equal 'Overridden' $run.Results[1].Result 'the next printer is still replaced'
+    Assert-Equal 'PRINTER: Zulu-Copier' (@($script:Uploads | ForEach-Object DisplayName) -join ',') 'only the clean printer reached the uploader'
+    Assert-Equal 'old-zulu' (@(Get-MockCalls -Method Delete | ForEach-Object { ($_.Uri -split '/')[-1] }) -join ',') 'only its old app was deleted'
+    Assert-Equal '1/2 Failed|2/2 Overridden' ($script:CaseProgress -join '|') 'both rows report progress'
+    Assert-Like '*WARNING: Alpha-Lobby: Exclusion lost:*' $run.Log 'and the reason is in the log'
+}
+
+Add-TestCase 'B66' 'override: an assignment filter on the old app fails that row, include and exclude filters alike' {
+    $filterId = '55555555-5555-5555-5555-555555555555'
+    foreach ($type in @('include', 'exclude')) {
+        $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha') }) `
+            -Assignments @{ 'old-alpha' = @(New-MockAssignment -GroupId 'g1' -FilterId $filterId -FilterType $type) }
+        Assert-Equal 'Failed' $run.Results[0].Result "$type filter: not processed"
+        Assert-Like "*Assignment filter lost: $type filter $filterId on Name of g1 (g1)*" $run.Results[0].Error "$type filter: named"
+        Assert-Equal 0 $script:Uploads.Count "$type filter: nothing uploaded"
+        Assert-Equal 0 @(Get-MockCalls | Where-Object { $_.Method -ne 'Get' }).Count "$type filter: reads only"
+    }
+}
+
+Add-TestCase 'B67' 'override: plain groups and All users / All devices work as before; changed groups and settings are logged, not a failure' {
+    $run = Invoke-OverrideCase -Rows @(
+        @{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha'); Required = @('/AllDevices'); Available = @('/AllUsers') }
+    ) -Assignments @{ 'old-alpha' = @((New-MockAssignment -Type 'allDevicesAssignmentTarget'), (New-MockAssignment -Type 'allLicensedUsersAssignmentTarget' -Intent 'available')) }
+    Assert-Equal 'Overridden' $run.Results[0].Result 'built-in targets that stay the same are replaced'
+    Assert-Equal '' $run.Log 'with nothing to report'
+    Assert-Equal 0 @(Get-MockCalls | Where-Object { $_.Uri -like '*/groups/*' }).Count 'and no group lookup'
+
+    $run = Invoke-OverrideCase -Rows @(
+        @{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha'); Required = @('g1'); Available = @('g-new') },
+        @{ Name = 'Zulu-Copier'; OldIds = @('old-zulu'); Required = @('g1'); Available = @('g-new') }
+    ) -Assignments @{
+        'old-alpha' = @((New-MockAssignment -GroupId 'g1' -Intent 'available' -Settings @{ notifications = 'hideAll' }), (New-MockAssignment -GroupId 'g-old'))
+        'old-zulu'  = @((New-MockAssignment -GroupId 'g1'))
+    }
+    Assert-Equal 'Overridden|Overridden' (@($run.Results | ForEach-Object Result) -join '|') 'changed groups and settings do not stop the bulk run'
+    Assert-Like "*WARNING: Alpha-Lobby: Setting lost: notifications = hideAll on Name of g1 (g1)*" $run.Log 'a lost setting is in the log'
+    Assert-Like "*WARNING: Alpha-Lobby: Group dropped: Name of g-old (g-old), 'required'*" $run.Log 'a dropped group is in the log'
+    Assert-Like "*WARNING: Alpha-Lobby: Intent changed: Name of g1 (g1): 'available' becomes 'required'*" $run.Log 'a changed intent is in the log'
+    Assert-Like "*WARNING: Alpha-Lobby: Group added: Name of g-new (g-new), 'available'*" $run.Log 'an added group is in the log'
+    Assert-Like "Setting lost: notifications = hideAll on Name of g1 (g1)* | Group dropped: Name of g-old (g-old), 'required' | *" $run.Results[0].AssignmentChanges 'and all of it is in the result row'
+    Assert-Equal '' $run.Results[0].Error 'not as an error: the row succeeded'
+    Assert-Equal 1 @(Get-MockCalls | Where-Object { $_.Uri -like '*/groups/g-new*' }).Count 'a group name is looked up once per run, not once per printer'
+}
+
+Add-TestCase 'B68' 'override: with several existing apps every one is read before the upload, and one bad app stops the row' {
+    $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-1', 'old-2') })
+    Assert-Equal 'Overridden' $run.Results[0].Result 'two plain old apps are replaced'
+    Assert-Equal 2 ([int]$script:Uploads[0].At) 'both were read before the upload'
+    Assert-Equal '/old-1/assignments|/old-2/assignments' ((@($script:Calls)[0..1] | ForEach-Object { $_.Uri -replace '^.*/mobileApps', '' }) -join '|') 'one assignments read each'
+    Assert-Equal 2 @(Get-MockCalls -Method Delete).Count 'and both deleted afterwards'
+
+    $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-1', 'old-2') }) `
+        -Assignments @{ 'old-2' = @((New-MockAssignment -GroupId 'g1'), (New-MockAssignment -GroupId 'g-x' -Type 'exclusionGroupAssignmentTarget')) }
+    Assert-Equal 'Failed' $run.Results[0].Result 'an exclusion on the second app is found'
+    Assert-Like '*in app old-2*' $run.Results[0].Error 'and says which app has it'
+
+    $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-1', 'old-2') }, @{ Name = 'Zulu-Copier'; OldIds = @('old-3') }) -Behaviour @{ 'old-1' = 'read-fails' } `
+        -Assignments @{ 'old-2' = @(New-MockAssignment -GroupId 'g-x' -Type 'exclusionGroupAssignmentTarget') }
+    Assert-Equal 'Failed|Overridden' (@($run.Results | ForEach-Object Result) -join '|') 'an unreadable app stops its own row only'
+    Assert-Like '*Cannot tell: the assignments of app old-1 could not be read*Exclusion lost:*in app old-2*' $run.Results[0].Error 'both problems are in the one message'
+    Assert-Like '*Check all assignments of the existing app in Intune, change its exclusions or assignment filters there and run this again*' $run.Results[0].Error 'and the advice covers both'
+    Assert-Equal '' $run.Results[0].AssignmentChanges 'nothing was replaced, so no change is claimed'
+    Assert-Equal 1 $script:Uploads.Count 'nothing was uploaded for that row'
+}
+
+Add-TestCase 'B69' 'override: an answer that cannot be understood is "cannot tell", never "no exclusions"' {
+    foreach ($case in @(
+        @{ Name = 'unknown target type'; How = 'ok';          List = @(New-MockAssignment -GroupId 'g1' -Type 'somethingNewAssignmentTarget'); Like = "*unrecognized target type 'microsoft.graph.somethingNewAssignmentTarget'*" },
+        @{ Name = 'empty answer';        How = 'empty-answer'; List = $null; Like = '*could not be read*without a list*' },
+        @{ Name = 'app already gone';    How = 'gone';         List = $null; Like = '*could not be read*' }
+    )) {
+        $assignments = @{}
+        if ($null -ne $case.List) { $assignments['old-alpha'] = $case.List }
+        $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha') }) -Behaviour @{ 'old-alpha' = $case.How } -Assignments $assignments
+        Assert-Equal 'Failed' $run.Results[0].Result "$($case.Name): not processed"
+        Assert-Like $case.Like $run.Results[0].Error "$($case.Name): explained"
+        Assert-Like '*Check the assignments of the existing app in Intune and run this again*' $run.Results[0].Error "$($case.Name): what to do"
+        Assert-Equal 0 $script:Uploads.Count "$($case.Name): nothing uploaded"
+        Assert-Equal 0 @(Get-MockCalls | Where-Object { $_.Method -ne 'Get' }).Count "$($case.Name): reads only"
+    }
+
+    # An app that is assigned to nobody is a real, empty list: replaced as before.
+    $run = Invoke-OverrideCase -Rows @(@{ Name = 'Alpha-Lobby'; OldIds = @('old-alpha') }) -Assignments @{ 'old-alpha' = @() }
+    Assert-Equal 'Overridden' $run.Results[0].Result 'an app without assignments is replaced'
+}
+
+Add-TestCase 'B76' 'Printer--InTune-BulkCreate shows a lost setting and a dropped group on screen and in results.csv, and that sheet can be used again' {
+    $menu = @($script:SetupFunctions | Where-Object { $_.Name -eq 'Printer--InTune-BulkCreate' })
+    Assert-Equal 1 $menu.Count 'the menu function exists once'
+    . ([scriptblock]::Create($menu[0].Extent.Text))
+
+    # Stand-ins for the rest of Setup, local to this case. Only what reaches the screen is kept.
+    function Write-Log { param([Parameter(Position = 0)][AllowEmptyString()][string]$Message, [Parameter(Position = 1)][string]$Level = 'INFO', [switch]$LogOnly) if (-not $LogOnly) { $script:Screen += ('{0}|{1}' -f $Level, $Message) } }
+    function Write-LogBlock { param($Message) }
+    function Clear-Host { }
+    function Pause { }
+    function Test-PrinterBulkReady { return $true }
+    function Set-URL { return 'https://git.example/repo' }
+    function Get-PDPrinterSourceCommit { param($RepoRoot) return 'abc1234' }
+    function Get-PrinterBulkJsonPath { param($Source) return $script:B76Json }
+    function Read-IntuneGroupList { param($Intent) if ($Intent -eq 'Required') { return @('IT PCs') } return @() }
+    function Read-GraphUploadYesNo { param($Question, $Default, $Note) return $true }
+    function Get-PDGraphCredential { return @{} }
+    function Get-PDGraphToken { param($Credential) return $script:FakeAuth }
+    function Make-InTuneWin { param($SourceFile) }
+    function Read-Host {
+        param([Parameter(Position = 0)][string]$Prompt)
+        if ($script:B76Answers.Count -eq 0) { throw "unexpected prompt: $Prompt" }
+        $answer = $script:B76Answers[0]; $script:B76Answers = @($script:B76Answers | Select-Object -Skip 1)
+        return $answer
+    }
+    function Edit-PrinterBulkSheet {
+        # The operator ticks Alpha-Lobby only.
+        param($Path, $Kind, $Problems)
+        $sheet = @(Import-Csv -LiteralPath $Path)
+        foreach ($line in $sheet) { $line.Include = $(if ($line.PrinterName -eq 'Alpha-Lobby') { 'Y' } else { 'N' }) }
+        $sheet | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+        return $true
+    }
+
+    $script:B76Json = New-TestJsonFile -Json $script:GoodJson
+    $script:B76OldAssignments = @()
+    $WorkingDirectory = Join-Path $script:TempRoot ('b76-' + [guid]::NewGuid().ToString('N'))
+    $bulkRoot = Join-Path $WorkingDirectory 'TEMP\PrinterBulk'
+    $Global:DeployMode = 'PRODUCTION'
+    $script:B76Old = (New-ExistingApp -Id 'old-alpha' -Name 'Alpha-Lobby' -Dept 'Facilities').DisplayName
+
+    Install-BulkCreateStubs
+    try {
+        $script:UploadPlan = @{}
+        Set-MockGraph -Router {
+            param($Method, $Uri)
+            if ($Method -eq 'Delete' -and $Uri -like '*/mobileApps/old-alpha') { return (New-MockResponse -Status 204) }
+            if ($Method -ne 'Get') { return $null }
+            if ($Uri -match '/groups\?') { return (New-MockResponse -Body @{ value = @(@{ id = 'g1'; displayName = 'IT PCs' }) }) }
+            if ($Uri -match '/groups/([^/?]+)') { return (New-MockResponse -Body @{ id = $Matches[1]; displayName = ('Name of ' + $Matches[1]) }) }
+            if ($Uri -like '*/mobileAppCategories*') { return (New-MockResponse -Body @{ value = @(@{ id = 'c1'; displayName = 'Printers' }) }) }
+            if ($Uri -like '*/mobileApps/old-alpha/assignments') { return (New-MockResponse -Body @{ value = @($script:B76OldAssignments) }) }
+            if ($Uri -like '*/mobileApps/old-alpha') { return (New-MockResponse -Body @{ id = 'old-alpha' }) }
+            if ($Uri -like '*/mobileApps?*') { return (New-MockResponse -Body @{ value = @(@{ id = 'old-alpha'; displayName = $script:B76Old }) }) }
+            return $null
+        }
+
+        $script:B76OldAssignments = @((New-MockAssignment -GroupId 'g1' -Settings @{ notifications = 'hideAll' }), (New-MockAssignment -GroupId 'g-old'))
+        $script:Screen = @(); $script:B76Answers = @('2', '1', 'yes')
+        Printer--InTune-BulkCreate
+        $screen = $script:Screen -join "`n"
+        Assert-Like '*SUCCESS|*Alpha-Lobby ... Overridden*' $screen 'the row still succeeds'
+        Assert-Like "*WARNING|     Alpha-Lobby is not assigned like the app it replaces:`nWARNING|          Setting lost: notifications = hideAll on Name of g1 (g1), 'required'`nWARNING|          Group dropped: Name of g-old (g-old), 'required'*" $screen 'the lost setting and the dropped group are on screen'
+        Assert-Like '*BULK CREATE FINISHED*WARNING|1 printer(s) are not assigned like the app they replaced*WARNING|     Alpha-Lobby: Setting lost:*Group dropped:*' $screen 'and in the final report'
+        Assert-True ($screen -notlike '*Needs attention*') 'not as a failure to retry'
+
+        $resultsPath = @(Get-ChildItem -LiteralPath $bulkRoot -Recurse -Filter 'results.csv')[0].FullName
+        $saved = @(Import-Csv -LiteralPath $resultsPath)
+        Assert-Equal 1 $saved.Count 'one row'
+        Assert-Like 'Setting lost:* | Group dropped:*' $saved[0].AssignmentChanges 'results.csv has them in their own column'
+        Assert-Equal '' $saved[0].Error 'and no error'
+
+        # The same sheet again (choice 3), with nothing left to lose: the old text does not come back.
+        $script:B76OldAssignments = @(New-MockAssignment -GroupId 'g1')
+        $earlier = Join-Path $WorkingDirectory 'earlier-results.csv'
+        Copy-Item -LiteralPath $resultsPath -Destination $earlier
+        Remove-Item -LiteralPath $bulkRoot -Recurse -Force
+        $script:Screen = @(); $script:B76Answers = @('3', $earlier, '1', 'yes')
+        Printer--InTune-BulkCreate
+        Assert-Like '*Alpha-Lobby ... Overridden*' ($script:Screen -join "`n") 'a results sheet with the new column can be used again'
+        Assert-True (($script:Screen -join "`n") -notlike '*not assigned like*') 'and nothing is reported when nothing changes'
+        Assert-Equal '' (@(Import-Csv -LiteralPath (@(Get-ChildItem -LiteralPath $bulkRoot -Recurse -Filter 'results.csv')[0].FullName))[0].AssignmentChanges) 'nor saved'
+        Assert-Equal 0 $script:B76Answers.Count 'every prompt was answered'
+    } finally {
+        Remove-BulkCreateStubs
+        Remove-Variable -Name DeployMode -Scope Global -ErrorAction SilentlyContinue
+    }
+}
+
+Add-TestCase 'B77' 'override: a change is not claimed when the new app was not created' {
+    $script:FailCase = @((New-MockAssignment -GroupId 'g1'), (New-MockAssignment -GroupId 'g-old'))
+    $catalog = Get-PDPrinterJsonCatalog -Path (New-TestJsonFile -Json $script:GoodJson)
+    Install-BulkCreateStubs
+    try {
+        $script:UploadPlan = @{ 'PRINTER: Zulu-Copier' = 'fail' }
+        Set-AppStoreMock -Behaviour @{} -Assignments @{ 'old-zulu' = $script:FailCase }
+        $results = @(Invoke-PDPrinterBulkCreate -StagedRows @(New-CreateRow -Name 'Zulu-Copier' -Action 'Override' -OldIds @('old-zulu')) -Catalog $catalog -AuthContext $script:FakeAuth `
+                        -Context @{ BackupFolder = (Join-Path $script:TempRoot 'b77'); IntuneWinPath = 'x'; RetryDelaySeconds = 0 })
+        Assert-Equal 'Failed' $results[0].Result 'the create failed'
+        Assert-True ($results[0].PSObject.Properties['AssignmentChanges'] -and $results[0].AssignmentChanges -eq '') 'the old app is untouched, so nothing changed'
     } finally {
         Remove-BulkCreateStubs
     }

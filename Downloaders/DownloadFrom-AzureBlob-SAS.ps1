@@ -145,11 +145,99 @@ function Test-PathSyntaxValidity {
 }
 
 
+# PD-LOGMASK-BEGIN
+# Keeps secrets out of console and log text. This block is the same in every script that has it;
+# Tests\LogRedaction.Tests.ps1 checks that.
+
+Function Protect-PDLogText {
+
+    # Returns the text with these hidden: the signature of a SAS URL or SAS token, the user part of a URL,
+    # GitHub and GitLab tokens, and the value of an argument, property or JSON name that ends in SASkey,
+    # SASurl or Token. Knows the plain, URL-encoded and JSON-escaped forms. Never throws. A text it cannot
+    # handle is replaced as a whole, so nothing unchecked is shown.
+
+    Param([AllowNull()][object]$Text)
+
+    try {
+        $safe = [string]$Text
+
+        # oauth2:<token>@host is how a repo token is put into a URL. A pasted token can hold a space, a slash
+        # or a quote, so everything up to the last @ of the line goes (without an @: the rest of the line).
+        $safe = [regex]::Replace($safe, '(?i)(oauth2(?::|%(?:25){0,3}3a))(?:[^\r\n]*(@|%(?:25){0,3}40)|[^\r\n]+)', '$1***$2')
+
+        # User part of any other URL: first user:password, where the password can hold a slash (a port number
+        # is not a password), then what is left. The same again for a URL-encoded URL.
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>@:]+:(?!\d{1,5}(?:[/\\?#\s"'']|$))(?:(?!:(?:\\?/){2})[^\s"<>])*@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(?<=[a-z0-9+.-])(:(?:\\?/){2})[^/\s"<>]+@', '$1***@')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}(?:2f|3a|40))[^\s"<>])+%(?:25){0,3}3a(?!\d{1,5}(?:[^0-9a-z]|$))(?:(?!%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})[^\s"<>])*(%(?:25){0,3}40)', '$1***$2')
+        $safe = [regex]::Replace($safe, '(?i)(%(?:25){0,3}3a(?:%(?:25){0,3}2f){2})(?:(?!%(?:25){0,3}2f)[^\s"<>])+(%(?:25){0,3}40)', '$1***$2')
+
+        # Signature of a SAS token
+        $safe = [regex]::Replace($safe, '(?i)((?:(?<![a-z])|(?<=%(?:25){0,3}[0-9a-f]{2}|\\[nrt]|\\u[0-9a-f]{4}))sig(?:=|\\{1,3}u003d|%(?:25){0,3}3d)(?:\\{0,3}["'']|\\{1,3}u002[27])?)(?:%(?!(?:25){0,3}26)[0-9a-f]{2}|\\{1,3}u(?!002[267]|003[ce])[0-9a-f]{4}|\\/|[a-z0-9+/=._-])+', '$1***')
+
+        # GitHub and GitLab tokens
+        $safe = [regex]::Replace($safe, '(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(gh[pousr]_|github_pat_|gl(?:pat|dt|ft|rt|cbt|ptt|soat)-)[A-Za-z0-9_.-]{10,}', '$1***')
+        $safe = [regex]::Replace($safe, '(gh[pousr]_|github_pat_)[A-Za-z0-9]{20,}', '$1***')
+
+        # Values given by name: -ApiToken abc, -SomeSASkey "a b", -X_Token:abc, APITOKEN=abc, "ApiToken": "abc"
+        $start  = '(?:(?<![\w-])|(?<=\\[nrt]|\\u[0-9a-f]{4}))'
+        $names  = '(?:SASkey|SASurl|Token|RegistryChanges)'
+        $quoted = '(?<q>\\{0,3}["'']|\\{1,3}u002[27])(?:\k<q>\k<q>|`.|(?!\k<q>)[^\r\n])*(?:\k<q>)?'
+        $bare   = '(?:(?!\\{0,3}["''])[^\s"''])+'
+        $safe = [regex]::Replace($safe, "(?i)$start([-\u2013-\u2015][\w-]*$names(?:[ \t]*[:=][ \t]*|[ \t]+(?!-[a-z])))(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)$start(?!PublicKeyToken=)([\w-]*$names=)(?:$quoted|$bare)", '$1${q}***${q}')
+        $safe = [regex]::Replace($safe, "(?i)(?<k>\\{0,3}[`"'])([\w .-]*$names)\k<k>([ \t]*:[ \t]*)$quoted", '${k}$1${k}$2${q}***${q}')
+        return $safe
+    } catch {
+        return 'This log text could not be checked for secrets, so it is not shown.'
+    }
+}
+
+Function Test-PDSecretName {
+
+    # $true when a value with this name is a secret. A value without a name counts as one.
+
+    Param([AllowNull()][object]$Name)
+
+    try {
+        $nameText = ([string]$Name).Trim(" `t'""")
+        if ($nameText -eq '') { return $true }
+        return ($nameText -match '(?i)(?:SASkey|SASurl|Token)$|^(?:RegistryChanges|ScriptParams|ScriptParamsBase64)$')
+    } catch {
+        return $true
+    }
+}
+
+Function Get-PDLogValue {
+
+    # Returns what may be shown for a named value. The name decides: a secret is only ever "blank" or
+    # "set (hidden)". In any other value the query string of a URL is left out, because that is where a
+    # SAS token sits.
+
+    Param([AllowNull()][object]$Name, [AllowNull()][object]$Value)
+
+    try {
+        if (Test-PDSecretName -Name $Name) {
+            if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'blank' }
+            return 'set (hidden)'
+        }
+        # The text of a nested object can hold names and values of its own
+        foreach ($item in @($Value)) { if ($item -is [System.Management.Automation.PSCustomObject]) { return '(details not shown)' } }
+        # Masked before as well: a "?" inside the user part of a URL is not the start of its query string
+        $safe = [regex]::Replace((Protect-PDLogText -Text $Value), '(?i)(https?:(?:\\?/){2}[^\s?"''<>]*)(?:\?[^\s"''<>]*)?', '$1')
+        return (Protect-PDLogText -Text $safe)
+    } catch {
+        return 'not shown'
+    }
+}
+# PD-LOGMASK-END
+
 function Write-Log {
     param(
         [string]$Message,
         [string]$Level = "INFO"
     )
+    $Message = Protect-PDLogText -Text $Message
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $logEntry = "[$timestamp] [$Level] $Message"
     
@@ -225,12 +313,12 @@ Write-Log "===== Azure Blob Downloader (SAS Token Method) ====="
 Write-Log "Working Directory: $WorkingDirectory"
 Write-Log "BlobName: $BlobName"
 Write-Log "--- Scenario A vars: ---"
-Write-Log "BlobSASurl = $BlobSASurl"
-Write-Log "BlobSAStoken = $BlobSAStoken"
+Write-Log "BlobSASurl = $(Get-PDLogValue -Name 'BlobSASurl' -Value $BlobSASurl)"
+Write-Log "BlobSAStoken = $(Get-PDLogValue -Name 'BlobSAStoken' -Value $BlobSAStoken)"
 Write-Log "--- Scenario B vars: ---"
 Write-Log "StorageAccountName = $StorageAccountName"
 Write-Log "ContainerName = $ContainerName"
-Write-Log "SasToken = $SasToken"
+Write-Log "SasToken = $(Get-PDLogValue -Name 'SasToken' -Value $SasToken)"
 Write-Log "===================================================="
 
 
@@ -263,7 +351,7 @@ If($BlobSASurl -ne "" -and $BlobSASurl -ne $null){
 
 }
 
-Write-Log "Target URL: $BlobUri"
+Write-Log "Target URL: $(Get-PDLogValue -Name 'BlobUri' -Value $BlobUri)"
 
 
 ## The Download
@@ -300,7 +388,7 @@ Try {
     }
 
     # Download the file
-    Write-Log "Attempting to download the file ($BlobName) from URL ($BlobUri)"
+    Write-Log "Attempting to download the file ($BlobName) from URL ($(Get-PDLogValue -Name 'BlobUri' -Value $BlobUri))"
     $Result =Invoke-WebRequest -Uri $BlobUri -OutFile $LocalDestinationPath -UseBasicParsing
 
 
@@ -342,7 +430,13 @@ Try {
 } Catch {
 
     Write-Log "===================================================="
-    Write-Log "SCRIPT: $ThisFileName | END | Script failed: $_" "ERROR"
+    # An error message can repeat the URL it was given, with the SAS token in it
+    $ErrorText = "$_"
+    if (-not [string]::IsNullOrEmpty($BlobUri)) { $ErrorText = $ErrorText.Replace($BlobUri, (Get-PDLogValue -Name 'BlobUri' -Value $BlobUri)) }
+    foreach ($Secret in @($SasToken, $BlobSAStoken)) {
+        if (-not [string]::IsNullOrWhiteSpace($Secret)) { $ErrorText = $ErrorText.Replace($Secret, '(hidden)') }
+    }
+    Write-Log "SCRIPT: $ThisFileName | END | Script failed: $(Get-PDLogValue -Name 'Error' -Value $ErrorText)" "ERROR"
 
     Exit 1
 }
